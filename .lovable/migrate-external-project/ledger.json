@@ -1,0 +1,18 @@
+{
+  "source": "github:khanhnguyenpro/Titan-Automation@25fd834",
+  "capabilities": [
+    {"capability": "code (tax lookup tab, customer list, quotation tab, PDF/CSV export)", "source": "src/App.tsx, src/components, src/utils", "outcome": "migrate", "status": "verified", "next_action": null},
+    {"capability": "schema", "source": "none (no database in source)", "outcome": "not_applicable", "status": "verified", "next_action": null},
+    {"capability": "records", "source": "browser localStorage (alu_* keys) + user's Google Sheet", "outcome": "preserve", "status": "verified", "next_action": "same storage keys kept; data lives in each user's browser / Google Sheet"},
+    {"capability": "auth identities", "source": "Firebase Google popup, used only to obtain a Google Sheets access token (no app accounts)", "outcome": "preserve", "status": "pending", "next_action": "user adds the Lovable preview/published domains to Firebase Authentication > Authorized domains"},
+    {"capability": "authorization", "source": "none", "outcome": "not_applicable", "status": "verified", "next_action": null},
+    {"capability": "uploaded file bytes", "source": "public/assets/aistudio/LOGO_TITAN_7e8f1592.png", "outcome": "migrate", "status": "verified", "next_action": null},
+    {"capability": "external provider: VietQR business lookup API", "source": "src/services/taxLookup.ts", "outcome": "preserve", "status": "verified", "next_action": null},
+    {"capability": "external provider: Google Sheets API", "source": "src/services/googleSheets.ts", "outcome": "preserve", "status": "pending", "next_action": "needs Google sign-in by user to verify"},
+    {"capability": "external provider: Gemini (@google/genai)", "source": "package.json only, no call sites", "outcome": "drop (unused)", "status": "verified", "next_action": null},
+    {"capability": "public endpoints / callbacks / webhooks / schedules", "source": "none", "outcome": "not_applicable", "status": "verified", "next_action": null},
+    {"capability": "secrets", "source": "GEMINI_API_KEY, APP_URL in .env.example, unused by code", "outcome": "not_needed", "status": "verified", "next_action": null},
+    {"capability": "cutover", "source": "Firebase authorized domains", "outcome": "pending", "status": "pending", "next_action": "add Lovable domains in Firebase console"},
+    {"capability": "verification", "source": "-", "outcome": "-", "status": "pending", "next_action": "Google sign-in + Sheets sync after Firebase authorized domains are added"}
+  ]
+}
