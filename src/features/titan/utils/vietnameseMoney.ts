@@ -160,8 +160,24 @@ export function formatCustomerSlugForQuote(customerName: string): string {
   return compact || 'KHACHHANG';
 }
 
-export function buildQuotationCode(customerName: string, isoDate: string, seq: number): string {
-  const prefix = formatCustomerSlugForQuote(customerName);
+function extractLastThreeDigits(raw?: string): string {
+  const digits = (raw ?? '').replace(/\D/g, '');
+  if (!digits) return '';
+  return digits.slice(-3);
+}
+
+export function buildQuotationCode(
+  customerName: string,
+  isoDate: string,
+  seq: number,
+  customerTaxCode = '',
+  customerPhone = '',
+  companyCode = ''
+): string {
+  const cleanCompanyCode = (companyCode || '').trim().replace(/\s+/g, '');
+  const basePrefix = cleanCompanyCode || formatCustomerSlugForQuote(customerName);
+  const tailDigits = extractLastThreeDigits(customerTaxCode) || extractLastThreeDigits(customerPhone);
+  const prefix = tailDigits ? `${basePrefix}_${tailDigits}` : basePrefix;
   const yymmdd = formatIsoToYyMmDd(isoDate);
   const seqStr = String(Math.max(1, seq)).padStart(2, '0');
   return `${prefix}-${yymmdd}-${seqStr}`;

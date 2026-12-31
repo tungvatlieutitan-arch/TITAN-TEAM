@@ -1,4 +1,5 @@
 import type { QuotationDraft } from '../../types/business';
+import { formatFormulaInput } from '../../utils/priceFormula';
 import { formatVnd } from '../../utils/vietnameseMoney';
 import { computeSupplierAmounts } from './quotationHelpers';
 
@@ -25,10 +26,10 @@ function formatMarginPct(diffTotal: number, grandTotal: number): string | null {
 export function NccReferencePanel({ draft, grandTotal, metrics }: NccReferencePanelProps) {
   const supplierRows = draft.items.map((item, idx) => {
     const calc = computeSupplierAmounts(item, draft.vatRate);
-    const isCollapsed = Boolean(item.supplierCollapsed);
+    const isCollapsed = item.supplierCollapsed !== false;
     const rawUnitPriceText = (item.unitPriceInput ?? '').trim();
     const sellingPriceText = rawUnitPriceText
-      ? rawUnitPriceText
+      ? formatFormulaInput(rawUnitPriceText)
       : item.unitPrice > 0
         ? formatVnd(item.unitPrice)
         : '—';
@@ -41,7 +42,7 @@ export function NccReferencePanel({ draft, grandTotal, metrics }: NccReferencePa
       supplierUnit: calc.unitPrice,
       supplierLineTotal: isCollapsed ? 0 : calc.lineTotal,
       isFormula: calc.evaluated.isFormula,
-      formulaText: (item.supplierPriceInput ?? '').trim(),
+      formulaText: formatFormulaInput((item.supplierPriceInput ?? '').trim()),
       error: isCollapsed ? null : calc.evaluated.error,
       qty: calc.qty,
       weight: calc.weight,
@@ -74,11 +75,10 @@ export function NccReferencePanel({ draft, grandTotal, metrics }: NccReferencePa
   return (
     <aside
       aria-label="So sánh giá Nhà cung cấp (chỉ tham khảo)"
-      className="no-print w-full shrink-0 text-xs text-[#16232E] xl:relative xl:w-[545px]"
+      className="no-print relative w-[440px] shrink-0 text-xs text-[#16232E]"
     >
-      {/* Desktop: row-aligned straight across from A4 quotation table */}
       {metrics.header && (
-        <div className="hidden xl:block">
+        <div>
           <div
             style={{ top: `${metrics.header.top - 22}px` }}
             className="absolute inset-x-0 flex items-center justify-between px-2 text-[11px] font-semibold text-[#556877]"
@@ -91,16 +91,16 @@ export function NccReferencePanel({ draft, grandTotal, metrics }: NccReferencePa
               top: `${metrics.header.top}px`,
               height: `${metrics.header.height}px`,
             }}
-            className="absolute inset-x-0 grid grid-cols-[90px_minmax(74px,1.2fr)_40px_50px_70px_54px_82px] items-center border-y border-l border-dashed border-y-[#16232E]/20 border-l-[#B9CBD3] bg-[#EFF5F7]/85 px-2 text-[11px] font-semibold text-[#16232E]"
+            className="absolute inset-x-0 grid grid-cols-[78px_minmax(60px,1fr)_34px_42px_62px_46px_74px] items-center border-y border-l border-dashed border-y-[#16232E]/20 border-l-[#B9CBD3] bg-[#EFF5F7]/85 px-2 text-[10.5px] font-semibold text-[#16232E]"
           >
             <div className="border-r border-dashed border-[#B9CBD3] pr-1.5 text-right text-[#0C7568]">
               Giá bán
             </div>
-            <div className="pl-1.5 pr-1.5">NCC</div>
+            <div className="pl-1.5 pr-1">NCC</div>
             <div className="pr-1 text-right">SL</div>
-            <div className="pr-1 text-right">TL/PCS</div>
-            <div className="pr-1.5 text-right">Đơn giá</div>
-            <div className="px-1 text-right">Thuế</div>
+            <div className="pr-1 text-right">TL</div>
+            <div className="pr-1 text-right">Đơn giá</div>
+            <div className="px-0.5 text-right">Thuế</div>
             <div className="text-right">Thành tiền</div>
           </div>
 
@@ -114,7 +114,7 @@ export function NccReferencePanel({ draft, grandTotal, metrics }: NccReferencePa
                   top: `${box.top}px`,
                   height: `${box.height}px`,
                 }}
-                className="absolute inset-x-0 grid grid-cols-[90px_minmax(74px,1.2fr)_40px_50px_70px_54px_82px] items-center border-b border-l border-dashed border-b-[#DCE6EA] border-l-[#B9CBD3] bg-[#FBFDFE] px-2 text-[11px]"
+                className="absolute inset-x-0 grid grid-cols-[78px_minmax(60px,1fr)_34px_42px_62px_46px_74px] items-center border-b border-l border-dashed border-b-[#DCE6EA] border-l-[#B9CBD3] bg-[#FBFDFE] px-2 text-[10.5px]"
               >
                 <div
                   title={row.sellingPriceText}
@@ -126,7 +126,7 @@ export function NccReferencePanel({ draft, grandTotal, metrics }: NccReferencePa
                   <div className="col-span-6 pl-2 text-[10px] italic text-[#8496A4]" />
                 ) : (
                   <>
-                    <div className="truncate pl-1.5 pr-1.5 text-[#16232E]" title={row.supplierName}>
+                    <div className="truncate pl-1.5 pr-1 text-[#16232E]" title={row.supplierName}>
                       {row.supplierName || <span className="text-[#8496A4]">—</span>}
                     </div>
                     <div className="pr-1 text-right font-mono tabular-nums text-[#16232E]">
@@ -138,13 +138,13 @@ export function NccReferencePanel({ draft, grandTotal, metrics }: NccReferencePa
                       }`}
                       title={
                         row.mode === 'kg'
-                          ? 'Đang tính giá theo Kg'
+                          ? 'Đang tính giá theo Kg (TL/PCS)'
                           : 'Đang tính giá theo PCS (không nhân trọng lượng)'
                       }
                     >
                       {row.mode === 'kg' ? formatVnd(row.weight) : '—'}
                     </div>
-                    <div className="pr-1.5 text-right font-mono tabular-nums leading-tight">
+                    <div className="pr-1 text-right font-mono tabular-nums leading-tight">
                       {row.error ? (
                         <span className="text-[10px] text-[#C93B2B]">Lỗi hàm</span>
                       ) : row.hasPrice ? (
@@ -153,7 +153,7 @@ export function NccReferencePanel({ draft, grandTotal, metrics }: NccReferencePa
                           {row.isFormula && (
                             <div
                               title={row.formulaText}
-                              className="truncate text-[10px] text-[#8496A4]"
+                              className="truncate text-[9.5px] text-[#8496A4]"
                             >
                               {row.formulaText}
                             </div>
@@ -163,9 +163,9 @@ export function NccReferencePanel({ draft, grandTotal, metrics }: NccReferencePa
                         <span className="text-[#8496A4]">—</span>
                       )}
                     </div>
-                    <div className="px-1 text-right leading-tight text-[#556877]">
+                    <div className="px-0.5 text-right leading-tight text-[#556877]">
                       {row.vatIncluded ? (
-                        <span className="text-[10px] font-medium text-[#0F8C7D]">
+                        <span className="text-[9.5px] font-medium text-[#0F8C7D]">
                           Gồm {row.vatRate}%
                         </span>
                       ) : (
@@ -174,7 +174,7 @@ export function NccReferencePanel({ draft, grandTotal, metrics }: NccReferencePa
                           {row.hasPrice && (
                             <div
                               title="Thuế tính trên 1 đơn giá NCC"
-                              className="truncate text-[10px] text-[#8496A4]"
+                              className="truncate text-[9.5px] text-[#8496A4]"
                             >
                               {formatVnd(row.unitVatAmount)}
                             </div>
@@ -222,109 +222,6 @@ export function NccReferencePanel({ draft, grandTotal, metrics }: NccReferencePa
           )}
         </div>
       )}
-
-      {/* Mobile / Tablet fallback (< xl) */}
-      <div className="rounded-xl border border-dashed border-[#C7D3D9] bg-[#FBFDFE] p-4 xl:hidden">
-        <div className="border-b border-[#DCE6EA] pb-2 font-semibold text-[#16232E]">
-          Tham khảo NCC (không xuất PDF)
-        </div>
-        <div className="mt-2 overflow-x-auto">
-          <table className="w-full border-collapse text-xs">
-            <thead>
-              <tr className="border-y border-[#16232E]/20 bg-[#EFF5F7] text-left font-semibold text-[#16232E]">
-                <th className="border-r border-dashed border-[#B9CBD3] px-2 py-2 text-right text-[#0C7568]">
-                  Giá bán
-                </th>
-                <th className="px-2 py-2">NCC</th>
-                <th className="px-2 py-2 text-right">SL</th>
-                <th className="px-2 py-2 text-right">TL/PCS</th>
-                <th className="px-2 py-2 text-right">Đơn giá</th>
-                <th className="px-2 py-2 text-right">Thuế</th>
-                <th className="px-2 py-2 text-right">Thành tiền</th>
-              </tr>
-            </thead>
-            <tbody>
-              {supplierRows.map((row) => (
-                <tr key={row.id} className="border-b border-[#DCE6EA]">
-                  <td
-                    title={row.sellingPriceText}
-                    className="whitespace-nowrap border-r border-dashed border-[#B9CBD3] px-2 py-2 text-right font-mono font-semibold tabular-nums text-[#0C7568]"
-                  >
-                    {row.sellingPriceText}
-                  </td>
-                  {row.isCollapsed ? (
-                    <td colSpan={6} className="px-2 py-2 text-[11px] italic text-[#8496A4]" />
-                  ) : (
-                    <>
-                      <td className="px-2 py-2 text-[#16232E]">{row.supplierName || '—'}</td>
-                      <td className="px-2 py-2 text-right font-mono tabular-nums">
-                        {formatVnd(row.qty)}
-                      </td>
-                      <td className="px-2 py-2 text-right font-mono tabular-nums">
-                        {row.mode === 'kg' ? formatVnd(row.weight) : '—'}
-                      </td>
-                      <td className="px-2 py-2 text-right font-mono tabular-nums">
-                        {row.error ? (
-                          <span className="text-[#C93B2B]">Lỗi hàm</span>
-                        ) : row.hasPrice ? (
-                          formatVnd(row.supplierUnit)
-                        ) : (
-                          '—'
-                        )}
-                      </td>
-                      <td className="px-2 py-2 text-right text-[#556877]">
-                        {row.vatIncluded ? (
-                          <span className="text-[11px] font-medium text-[#0F8C7D]">
-                            Gồm {row.vatRate}%
-                          </span>
-                        ) : (
-                          <div className="font-mono leading-tight tabular-nums text-right">
-                            <div className="text-[#16232E]">{row.vatRate}%</div>
-                            {row.hasPrice && (
-                              <div className="text-[10px] text-[#8496A4]">
-                                {formatVnd(row.unitVatAmount)}
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </td>
-                      <td
-                        title={buildFormulaTooltip(row)}
-                        className="px-2 py-2 text-right font-mono font-semibold tabular-nums"
-                      >
-                        {row.hasPrice ? formatVnd(row.supplierLineTotal) : '—'}
-                      </td>
-                    </>
-                  )}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        {anySupplierData && (
-          <div className="mt-3 space-y-1 border-t border-[#DCE6EA] pt-2.5 text-xs">
-            <div className="flex justify-between text-[#556877]">
-              <span>Tổng tiền NCC:</span>
-              <span className="font-mono font-semibold text-[#16232E] tabular-nums">
-                {formatVnd(totalSupplier)} đ
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2 text-[#556877]">
-              <span>Chênh lệch (Bán − NCC):</span>
-              <span
-                title="Tỷ suất lợi nhuận gộp tính trên tổng giá bán"
-                className={`font-mono font-semibold tabular-nums ${
-                  diffTotal >= 0 ? 'text-[#0F8C7D]' : 'text-[#C93B2B]'
-                }`}
-              >
-                {diffTotal >= 0 ? '+' : ''}
-                {formatVnd(diffTotal)} đ
-                {marginPct ? ` (${marginPct})` : ''}
-              </span>
-            </div>
-          </div>
-        )}
-      </div>
     </aside>
   );
 }

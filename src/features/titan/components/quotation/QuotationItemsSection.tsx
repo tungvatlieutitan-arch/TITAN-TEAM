@@ -5,6 +5,8 @@ import {
   ChevronUp,
   History,
   Plus,
+  RotateCcw,
+  Settings2,
   Trash2,
   X,
 } from 'lucide-react';
@@ -15,24 +17,27 @@ import type {
   QuotationItem,
 } from '../../types/business';
 import {
+  buildAutoProductName,
   computePieceWeightKg,
   formatDotsInteger,
   getDefaultDensityForGrade,
+  getDefaultUnitForShape,
   getDimensionFieldsForShape,
   parseDecimalInput,
 } from '../../utils/materialCatalog';
 import {
   evaluatePriceFormula,
-  formatPlainNumberInput,
   hasFormulaSyntax,
 } from '../../utils/priceFormula';
 import { buildQuotationCode, formatVnd } from '../../utils/vietnameseMoney';
+import { FormulaInput } from '../FormulaInput';
 import {
   buildQuotationHistoryIndex,
   CUSTOM_OPTION_VALUE,
   computeLineAmounts,
   computeSupplierAmounts,
   findMatchingHistory,
+  formatAutoWeightInput,
 } from './quotationHelpers';
 
 interface QuotationItemsSectionProps {
@@ -48,6 +53,9 @@ interface QuotationItemsSectionProps {
   onUpdateDraft: (updater: (prev: QuotationDraft) => QuotationDraft) => void;
   onUpdateItem: (id: string, patch: Partial<QuotationItem>) => void;
   onUpdateItemDimension: (itemId: string, dimKey: string, value: string) => void;
+  onUpdateGradeDensity?: (grade: string, densityValue: string) => void;
+  onOpenProductNameConfig?: () => void;
+  onNewQuoteNumber?: () => void;
   onAddItem: () => void;
   onRemoveItem: (id: string) => void;
   onOpenCustomGradeModal: (itemId: string) => void;
@@ -68,6 +76,9 @@ export function QuotationItemsSection({
   onUpdateDraft,
   onUpdateItem,
   onUpdateItemDimension,
+  onUpdateGradeDensity,
+  onOpenProductNameConfig,
+  onNewQuoteNumber,
   onAddItem,
   onRemoveItem,
   onOpenCustomGradeModal,
@@ -75,6 +86,7 @@ export function QuotationItemsSection({
   onOpenCustomUnitModal,
 }: QuotationItemsSectionProps) {
   const [collapsedItems, setCollapsedItems] = useState<Record<string, boolean>>({});
+  const [notesOpen, setNotesOpen] = useState(false);
   const [duplicateModal, setDuplicateModal] = useState<{
     itemId: string;
     itemIndex: number;
@@ -101,19 +113,46 @@ export function QuotationItemsSection({
 
   return (
     <section className="space-y-5" aria-labelledby="quotation-items-heading">
-      <div>
-        <p className="text-xs font-semibold tracking-wide text-[#556877]">
-          02. Sản phẩm &amp; điều khoản
-        </p>
-        <h2 id="quotation-items-heading" className="mt-1 text-lg font-semibold text-[#16232E]">
-          Chi tiết hạng mục báo giá
-        </h2>
+      <div className="flex flex-wrap items-end justify-between gap-2">
+        <div>
+          <p className="text-xs font-semibold tracking-wide text-[#556877]">
+            02. Sản phẩm &amp; điều khoản
+          </p>
+          <h2 id="quotation-items-heading" className="mt-1 text-lg font-semibold text-[#16232E]">
+            Chi tiết hạng mục báo giá
+          </h2>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {onNewQuoteNumber && (
+            <button
+              type="button"
+              onClick={() => {
+                onSetManualQuoteCode(false);
+                onNewQuoteNumber();
+              }}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#DCE6EA] bg-white px-3 text-xs font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] whitespace-nowrap shrink-0"
+            >
+              <RotateCcw className="h-3.5 w-3.5 text-[#556877]" aria-hidden="true" />
+              <span>Số báo giá mới</span>
+            </button>
+          )}
+          {showMaterialAndNcc && onOpenProductNameConfig && (
+            <button
+              type="button"
+              onClick={onOpenProductNameConfig}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#DCE6EA] bg-white px-3 text-xs font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] whitespace-nowrap shrink-0"
+            >
+              <Settings2 className="h-3.5 w-3.5 text-[#0F8C7D]" aria-hidden="true" />
+              <span>Thiết lập tên sản phẩm</span>
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="grid gap-3 sm:grid-cols-3">
         <div>
           <label htmlFor="quote-number" className="block text-xs font-medium text-[#556877]">
-            Số báo giá (Tên khách + YYMMDD + STT)
+            Số báo giá (Tên khách_3 số cuối MST/SĐT - YYMMDD - STT)
           </label>
           <input
             id="quote-number"
@@ -145,7 +184,13 @@ export function QuotationItemsSection({
                 return {
                   ...prev,
                   quoteDate: nextDate,
-                  quoteNumber: buildQuotationCode(prev.customerName, nextDate, seq),
+                  quoteNumber: buildQuotationCode(
+                    prev.customerName,
+                    nextDate,
+                    seq,
+                    prev.customerTaxCode,
+                    prev.customerPhone
+                  ),
                 };
               });
             }}
@@ -185,7 +230,12 @@ export function QuotationItemsSection({
           const supplierCalc = computeSupplierAmounts(item, draft.vatRate);
           const supplierEval = supplierCalc.evaluated;
           const isItemCollapsed = Boolean(collapsedItems[item.id]);
-          const isSupplierCollapsed = Boolean(item.supplierCollapsed);
+          const isSupplierCollapsed = item.supplierCollapsed !== false;
+          const autoProductName = buildAutoProductName({
+            shape: item.materialShape,
+            grade: item.materialGrade,
+            dims: item.materialDims,
+          });
 
           const rawUnitPriceInput = item.unitPriceInput ?? '';
           const isUnitPriceFormulaCheck = hasFormulaSyntax(rawUnitPriceInput);
@@ -195,9 +245,7 @@ export function QuotationItemsSection({
               : null;
           const isUnitPriceFormula = Boolean(unitPriceEval?.isFormula);
           const unitPriceDisplayValue = rawUnitPriceInput
-            ? isUnitPriceFormulaCheck
-              ? rawUnitPriceInput
-              : formatPlainNumberInput(rawUnitPriceInput)
+            ? rawUnitPriceInput
             : formatDotsInteger(item.unitPrice);
 
           const rawQtyInput = item.quantityInput ?? '';
@@ -208,27 +256,17 @@ export function QuotationItemsSection({
               : null;
           const isQtyFormula = Boolean(qtyEval?.isFormula);
           const qtyDisplayValue = rawQtyInput
-            ? isQtyFormulaCheck
-              ? rawQtyInput
-              : formatPlainNumberInput(rawQtyInput)
+            ? rawQtyInput
             : formatDotsInteger(item.quantity);
 
           const rawSupplierQtyInput = item.supplierQty ?? '';
           const isSupplierQtyFormulaCheck = hasFormulaSyntax(rawSupplierQtyInput);
-          const supplierQtyDisplayValue = rawSupplierQtyInput
-            ? isSupplierQtyFormulaCheck
-              ? rawSupplierQtyInput
-              : formatPlainNumberInput(rawSupplierQtyInput)
-            : '';
+          const supplierQtyDisplayValue = rawSupplierQtyInput;
           const supplierQtyEval = supplierCalc.qtyEval;
 
           const rawSupplierPriceInput = item.supplierPriceInput ?? '';
           const isSupplierPriceFormulaCheck = hasFormulaSyntax(rawSupplierPriceInput);
-          const supplierPriceDisplayValue = rawSupplierPriceInput
-            ? isSupplierPriceFormulaCheck
-              ? rawSupplierPriceInput
-              : formatPlainNumberInput(rawSupplierPriceInput)
-            : '';
+          const supplierPriceDisplayValue = rawSupplierPriceInput;
 
           const weightInfo =
             dimensionFields.length > 0
@@ -251,6 +289,21 @@ export function QuotationItemsSection({
             unitOptions.find(
               (u) => u.toLocaleLowerCase('vi') === (item.unit ?? '').toLocaleLowerCase('vi')
             ) ?? item.unit;
+
+          const gradeOptions =
+            item.materialGrade &&
+            !materialGrades.some(
+              (g) => g.toLocaleLowerCase('vi') === item.materialGrade!.toLocaleLowerCase('vi')
+            )
+              ? [item.materialGrade, ...materialGrades]
+              : materialGrades;
+          const shapeOptions =
+            item.materialShape &&
+            !materialShapes.some(
+              (s) => s.toLocaleLowerCase('vi') === item.materialShape!.toLocaleLowerCase('vi')
+            )
+              ? [item.materialShape, ...materialShapes]
+              : materialShapes;
 
           const hasDuplicates = showMaterialAndNcc && historyMatches.length > 0;
 
@@ -333,18 +386,246 @@ export function QuotationItemsSection({
 
               {!isItemCollapsed && (
                 <div className="space-y-3 p-3.5">
-                  <div className="grid gap-2.5 lg:grid-cols-[minmax(150px,2fr)_84px_124px_156px_200px_minmax(120px,1.2fr)]">
-                    <div>
+                  {/* Row 1: Material Shape BEFORE Grade + Dimensions + KLR (above product name row) */}
+                  {showMaterialAndNcc && (
+                    <div className="flex flex-wrap items-end gap-2.5 border-b border-[#EFF5F7] pb-3">
+                      <div className="w-full sm:w-44">
+                        <label className="block text-[11px] font-medium text-[#556877]">
+                          Dạng vật liệu
+                        </label>
+                        <select
+                          value={item.materialShape ?? ''}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val === CUSTOM_OPTION_VALUE) {
+                              onOpenCustomShapeModal(item.id);
+                            } else {
+                              const nextDims =
+                                val === item.materialShape ? (item.materialDims ?? {}) : {};
+                              const defaultUnit = getDefaultUnitForShape(val);
+                              const nextAutoName = !item.nameManual
+                                ? buildAutoProductName({
+                                    shape: val,
+                                    grade: item.materialGrade,
+                                    dims: nextDims,
+                                  })
+                                : item.name;
+                              onUpdateItem(item.id, {
+                                materialShape: val,
+                                materialDims: nextDims,
+                                ...(defaultUnit ? { unit: defaultUnit } : {}),
+                                ...(!item.nameManual ? { name: nextAutoName } : {}),
+                              });
+                            }
+                          }}
+                          className="mt-1 h-9 w-full rounded border border-[#DCE6EA] bg-white px-2.5 text-sm text-[#16232E] focus:border-[#0F8C7D] focus:outline-none"
+                        >
+                          <option value="">-- Chọn Dạng vật liệu --</option>
+                          {shapeOptions.map((shape) => (
+                            <option key={shape} value={shape}>
+                              {shape}
+                            </option>
+                          ))}
+                          <option value={CUSTOM_OPTION_VALUE}>Khác</option>
+                        </select>
+                      </div>
+
+                      <div className="w-full sm:w-44">
+                        <label className="block text-[11px] font-medium text-[#556877]">
+                          Mác vật liệu
+                        </label>
+                        <select
+                          value={item.materialGrade ?? ''}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val === CUSTOM_OPTION_VALUE) {
+                              onOpenCustomGradeModal(item.id);
+                            } else {
+                              const defaultDensity = getDefaultDensityForGrade(val);
+                              const nextAutoName = !item.nameManual
+                                ? buildAutoProductName({
+                                    shape: item.materialShape,
+                                    grade: val,
+                                    dims: item.materialDims,
+                                  })
+                                : item.name;
+                              onUpdateItem(item.id, {
+                                materialGrade: val,
+                                ...(defaultDensity !== null
+                                  ? { materialDensity: String(defaultDensity) }
+                                  : val === ''
+                                    ? { materialDensity: '' }
+                                    : {}),
+                                ...(!item.nameManual ? { name: nextAutoName } : {}),
+                              });
+                            }
+                          }}
+                          className="mt-1 h-9 w-full rounded border border-[#DCE6EA] bg-white px-2.5 text-sm text-[#16232E] focus:border-[#0F8C7D] focus:outline-none"
+                        >
+                          <option value="">-- Chọn Mác vật liệu --</option>
+                          {gradeOptions.map((grade) => (
+                            <option key={grade} value={grade}>
+                              {grade}
+                            </option>
+                          ))}
+                          <option value={CUSTOM_OPTION_VALUE}>Khác</option>
+                        </select>
+                      </div>
+
+                      {dimensionFields.map((field) => (
+                        <div key={field.key} className="min-w-28 flex-1 sm:max-w-44">
+                          <label
+                            title={field.title}
+                            className="block truncate text-[11px] font-medium text-[#556877]"
+                          >
+                            <span className="font-semibold text-[#16232E]">{field.label}</span>
+                            {field.title && field.title !== field.label && (
+                              <span> · {field.title}</span>
+                            )}
+                          </label>
+                          <input
+                            type="text"
+                            placeholder={field.title}
+                            value={item.materialDims?.[field.key] ?? ''}
+                            onChange={(e) =>
+                              onUpdateItemDimension(item.id, field.key, e.target.value)
+                            }
+                            className="mt-1 h-9 w-full rounded border border-[#DCE6EA] bg-[#F6FAFB] px-2.5 font-mono text-sm text-[#16232E] placeholder:font-sans placeholder:text-[#8496A4] focus:border-[#0F8C7D] focus:bg-white focus:outline-none"
+                          />
+                        </div>
+                      ))}
+
+                      {dimensionFields.length > 0 && (
+                        <>
+                          <div className="w-28 shrink-0">
+                            <label
+                              title="Khối lượng riêng (g/cm³) — tự cập nhật vào cấu hình khi sửa tay"
+                              className="block truncate text-[11px] font-medium text-[#556877]"
+                            >
+                              KLR (g/cm³)
+                            </label>
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              placeholder="VD: 7.93"
+                              value={item.materialDensity ?? ''}
+                              onChange={(e) =>
+                                onUpdateItem(item.id, { materialDensity: e.target.value })
+                              }
+                              onBlur={(e) => {
+                                const grade = (item.materialGrade ?? '').trim();
+                                const val = e.target.value.trim();
+                                if (grade && val) {
+                                  onUpdateGradeDensity?.(grade, val);
+                                }
+                              }}
+                              className="mt-1 h-9 w-full rounded border border-[#DCE6EA] bg-[#F6FAFB] px-2.5 font-mono text-sm text-[#16232E] tabular-nums placeholder:font-sans placeholder:text-[#8496A4] focus:border-[#0F8C7D] focus:bg-white focus:outline-none"
+                            />
+                          </div>
+
+                          {weightInfo.weightKg !== null &&
+                            (() => {
+                              const unitLabel = (item.unit ?? '').trim();
+                              const isUnitKg = unitLabel.toLocaleLowerCase('vi') === 'kg';
+                              const hasQty =
+                                Number.isFinite(item.quantity) && item.quantity > 0;
+                              const totalWeightKg =
+                                !isUnitKg && hasQty
+                                  ? weightInfo.weightKg * item.quantity
+                                  : null;
+                              const formatKg = (val: number) =>
+                                val.toLocaleString('vi-VN', { maximumFractionDigits: 3 });
+
+                              return (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <div className="flex h-9 shrink-0 items-center rounded border border-[#CBE7E2] bg-[#EFFAF8] px-2.5 font-mono text-xs font-semibold text-[#0F8C7D] tabular-nums whitespace-nowrap">
+                                    {weightInfo.unit === 'kg/m' ? 'KL / 1m: ' : 'KL / 1 PCS: '}
+                                    {formatKg(weightInfo.weightKg)} kg
+                                  </div>
+                                  {totalWeightKg !== null && (
+                                    <div
+                                      title="Tổng khối lượng tương ứng theo số lượng hạng mục"
+                                      className="flex h-9 shrink-0 items-center rounded border border-[#CBE7E2] bg-white px-2.5 font-mono text-xs font-semibold text-[#0C7568] tabular-nums whitespace-nowrap"
+                                    >
+                                      {formatKg(totalWeightKg)} kg /{' '}
+                                      {formatKg(item.quantity)}
+                                      {unitLabel ? ` ${unitLabel}` : ''}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })()}
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Row 2: Product Name / Specs + Qty + Unit + Price + VAT + Note */}
+                  <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-[minmax(150px,2fr)_124px_84px_156px_200px_minmax(120px,1.2fr)]">
+                    <div className="sm:col-span-2 lg:col-span-1">
                       <label className="block text-[11px] font-medium text-[#556877]">
                         Tên sản phẩm / quy cách
                       </label>
                       <input
                         type="text"
-                        placeholder="Tên sản phẩm / quy cách"
+                        placeholder={autoProductName || 'Tên sản phẩm / quy cách'}
                         value={item.name}
-                        onChange={(e) => onUpdateItem(item.id, { name: e.target.value })}
-                        className="mt-1 h-9 w-full rounded border border-[#DCE6EA] px-2.5 text-sm text-[#16232E] focus:border-[#0F8C7D] focus:outline-none"
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          if (!nextVal) {
+                            onUpdateItem(item.id, { name: '', nameManual: false });
+                          } else {
+                            onUpdateItem(item.id, { name: nextVal, nameManual: true });
+                          }
+                        }}
+                        onBlur={() => {
+                          if (!item.name.trim() && autoProductName) {
+                            onUpdateItem(item.id, { name: autoProductName, nameManual: false });
+                          }
+                        }}
+                        className="mt-1 h-9 w-full rounded border border-[#DCE6EA] px-2.5 text-sm text-[#16232E] placeholder:text-[#8496A4] focus:border-[#0F8C7D] focus:outline-none"
                       />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-medium text-[#556877]">
+                        SL (số hoặc hàm)
+                      </label>
+                      <FormulaInput
+                        placeholder="0 hoặc =10*2"
+                        value={qtyDisplayValue}
+                        onClear={() => onUpdateItem(item.id, { quantityInput: '', quantity: 0 })}
+                        onChangeValue={(next, isFormula) => {
+                          if (isFormula) {
+                            const evalRes = evaluatePriceFormula(next);
+                            onUpdateItem(item.id, {
+                              quantityInput: next,
+                              quantity:
+                                evalRes.value !== null
+                                  ? Math.max(0, Math.round(evalRes.value * 100) / 100)
+                                  : item.quantity,
+                            });
+                          } else {
+                            const parsed = parseDecimalInput(next);
+                            onUpdateItem(item.id, {
+                              quantityInput: next,
+                              quantity: Math.max(0, parsed),
+                            });
+                          }
+                        }}
+                        className={`mt-1 h-9 w-full rounded border px-2 text-right font-mono text-sm text-[#16232E] tabular-nums focus:outline-none ${
+                          qtyEval?.error
+                            ? 'border-[#C93B2B] bg-[#FDF2F0]'
+                            : 'border-[#DCE6EA] focus:border-[#0F8C7D]'
+                        }`}
+                      />
+                      {qtyEval?.error ? (
+                        <p className="mt-1 text-[11px] text-[#C93B2B]">{qtyEval.error}</p>
+                      ) : qtyEval && isQtyFormula && qtyEval.value !== null ? (
+                        <p className="mt-1 text-right font-mono text-[11px] text-[#0F8C7D] tabular-nums">
+                          = {formatVnd(qtyEval.value)}
+                        </p>
+                      ) : null}
                     </div>
 
                     <div>
@@ -373,79 +654,28 @@ export function QuotationItemsSection({
 
                     <div>
                       <label className="block text-[11px] font-medium text-[#556877]">
-                        SL (số hoặc hàm)
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="0 hoặc =10*2"
-                        value={qtyDisplayValue}
-                        onChange={(e) => {
-                          const raw = e.target.value;
-                          if (!raw.trim()) {
-                            onUpdateItem(item.id, { quantityInput: '', quantity: 0 });
-                            return;
-                          }
-                          if (hasFormulaSyntax(raw)) {
-                            const evalRes = evaluatePriceFormula(raw);
-                            onUpdateItem(item.id, {
-                              quantityInput: raw,
-                              quantity:
-                                evalRes.value !== null
-                                  ? Math.max(0, Math.round(evalRes.value * 100) / 100)
-                                  : item.quantity,
-                            });
-                          } else {
-                            const formatted = formatPlainNumberInput(raw, qtyDisplayValue);
-                            const parsed = parseDecimalInput(formatted);
-                            onUpdateItem(item.id, {
-                              quantityInput: formatted,
-                              quantity: Math.max(0, parsed),
-                            });
-                          }
-                        }}
-                        className={`mt-1 h-9 w-full rounded border px-2 text-right font-mono text-sm text-[#16232E] tabular-nums focus:outline-none ${
-                          qtyEval?.error
-                            ? 'border-[#C93B2B] bg-[#FDF2F0]'
-                            : 'border-[#DCE6EA] focus:border-[#0F8C7D]'
-                        }`}
-                      />
-                      {qtyEval?.error ? (
-                        <p className="mt-1 text-[11px] text-[#C93B2B]">{qtyEval.error}</p>
-                      ) : qtyEval && isQtyFormula && qtyEval.value !== null ? (
-                        <p className="mt-1 text-right font-mono text-[11px] text-[#0F8C7D] tabular-nums">
-                          = {formatVnd(qtyEval.value)}
-                        </p>
-                      ) : null}
-                    </div>
-
-                    <div>
-                      <label className="block text-[11px] font-medium text-[#556877]">
                         Đơn giá (số hoặc hàm)
                       </label>
-                      <input
-                        type="text"
+                      <FormulaInput
                         placeholder="0 hoặc =100*5"
                         value={unitPriceDisplayValue}
-                        onChange={(e) => {
-                          const raw = e.target.value;
-                          if (!raw.trim()) {
-                            onUpdateItem(item.id, { unitPriceInput: '', unitPrice: 0 });
-                            return;
-                          }
-                          if (hasFormulaSyntax(raw)) {
-                            const evalRes = evaluatePriceFormula(raw);
+                        onClear={() =>
+                          onUpdateItem(item.id, { unitPriceInput: '', unitPrice: 0 })
+                        }
+                        onChangeValue={(next, isFormula) => {
+                          if (isFormula) {
+                            const evalRes = evaluatePriceFormula(next);
                             onUpdateItem(item.id, {
-                              unitPriceInput: raw,
+                              unitPriceInput: next,
                               unitPrice:
                                 evalRes.value !== null
                                   ? Math.round(evalRes.value * 100) / 100
                                   : item.unitPrice,
                             });
                           } else {
-                            const formatted = formatPlainNumberInput(raw, unitPriceDisplayValue);
-                            const parsed = parseDecimalInput(formatted);
+                            const parsed = parseDecimalInput(next);
                             onUpdateItem(item.id, {
-                              unitPriceInput: formatted,
+                              unitPriceInput: next,
                               unitPrice: Math.max(0, parsed),
                             });
                           }
@@ -500,7 +730,7 @@ export function QuotationItemsSection({
                       </div>
                     </div>
 
-                    <div>
+                    <div className="sm:col-span-2 lg:col-span-1">
                       <label className="block text-[11px] font-medium text-[#556877]">
                         Ghi chú
                       </label>
@@ -514,133 +744,11 @@ export function QuotationItemsSection({
                     </div>
                   </div>
 
-                  {/* Material Metadata Row + Supplier (NCC) — hidden when structured sheet is not connected */}
+                  {/* Supplier (NCC) — hidden when structured sheet is not connected */}
                   {showMaterialAndNcc && (
-                  <div className="border-t border-[#EFF5F7] pt-3">
-                    <div className="flex flex-wrap items-end gap-2.5">
-                      <div className="w-full sm:w-44">
-                        <label className="block text-[11px] font-medium text-[#556877]">
-                          Mác vật liệu
-                        </label>
-                        <select
-                          value={item.materialGrade ?? ''}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            if (val === CUSTOM_OPTION_VALUE) {
-                              onOpenCustomGradeModal(item.id);
-                            } else {
-                              const defaultDensity = getDefaultDensityForGrade(val);
-                              onUpdateItem(item.id, {
-                                materialGrade: val,
-                                ...(defaultDensity !== null
-                                  ? { materialDensity: String(defaultDensity) }
-                                  : val === ''
-                                    ? { materialDensity: '' }
-                                    : {}),
-                              });
-                            }
-                          }}
-                          className="mt-1 h-9 w-full rounded border border-[#DCE6EA] bg-white px-2.5 text-sm text-[#16232E] focus:border-[#0F8C7D] focus:outline-none"
-                        >
-                          <option value="">-- Chọn Mác vật liệu --</option>
-                          {materialGrades.map((grade) => (
-                            <option key={grade} value={grade}>
-                              {grade}
-                            </option>
-                          ))}
-                          <option value={CUSTOM_OPTION_VALUE}>Khác</option>
-                        </select>
-                      </div>
-
-                      <div className="w-full sm:w-44">
-                        <label className="block text-[11px] font-medium text-[#556877]">
-                          Dạng vật liệu
-                        </label>
-                        <select
-                          value={item.materialShape ?? ''}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            if (val === CUSTOM_OPTION_VALUE) {
-                              onOpenCustomShapeModal(item.id);
-                            } else {
-                              onUpdateItem(item.id, {
-                                materialShape: val,
-                                materialDims:
-                                  val === item.materialShape ? (item.materialDims ?? {}) : {},
-                              });
-                            }
-                          }}
-                          className="mt-1 h-9 w-full rounded border border-[#DCE6EA] bg-white px-2.5 text-sm text-[#16232E] focus:border-[#0F8C7D] focus:outline-none"
-                        >
-                          <option value="">-- Chọn Dạng vật liệu --</option>
-                          {materialShapes.map((shape) => (
-                            <option key={shape} value={shape}>
-                              {shape}
-                            </option>
-                          ))}
-                          <option value={CUSTOM_OPTION_VALUE}>Khác</option>
-                        </select>
-                      </div>
-
-                      {dimensionFields.map((field) => (
-                        <div key={field.key} className="min-w-28 flex-1 sm:max-w-44">
-                          <label
-                            title={field.title}
-                            className="block truncate text-[11px] font-medium text-[#556877]"
-                          >
-                            <span className="font-semibold text-[#16232E]">{field.label}</span>
-                            {field.title && field.title !== field.label && (
-                              <span> · {field.title}</span>
-                            )}
-                          </label>
-                          <input
-                            type="text"
-                            placeholder={field.title}
-                            value={item.materialDims?.[field.key] ?? ''}
-                            onChange={(e) =>
-                              onUpdateItemDimension(item.id, field.key, e.target.value)
-                            }
-                            className="mt-1 h-9 w-full rounded border border-[#DCE6EA] bg-[#F6FAFB] px-2.5 font-mono text-sm text-[#16232E] placeholder:font-sans placeholder:text-[#8496A4] focus:border-[#0F8C7D] focus:bg-white focus:outline-none"
-                          />
-                        </div>
-                      ))}
-
-                      {dimensionFields.length > 0 && (
-                        <>
-                          <div className="w-28 shrink-0">
-                            <label
-                              title="Khối lượng riêng (g/cm³)"
-                              className="block truncate text-[11px] font-medium text-[#556877]"
-                            >
-                              KLR (g/cm³)
-                            </label>
-                            <input
-                              type="text"
-                              inputMode="decimal"
-                              placeholder="VD: 7.93"
-                              value={item.materialDensity ?? ''}
-                              onChange={(e) =>
-                                onUpdateItem(item.id, { materialDensity: e.target.value })
-                              }
-                              className="mt-1 h-9 w-full rounded border border-[#DCE6EA] bg-[#F6FAFB] px-2.5 font-mono text-sm text-[#16232E] tabular-nums placeholder:font-sans placeholder:text-[#8496A4] focus:border-[#0F8C7D] focus:bg-white focus:outline-none"
-                            />
-                          </div>
-
-                          {weightInfo.weightKg !== null && (
-                            <div className="flex h-9 shrink-0 items-center rounded border border-[#CBE7E2] bg-[#EFFAF8] px-2.5 font-mono text-xs font-semibold text-[#0F8C7D] tabular-nums whitespace-nowrap">
-                              {weightInfo.unit === 'kg/m' ? 'KL / 1m: ' : 'KL / 1 PCS: '}
-                              {weightInfo.weightKg.toLocaleString('vi-VN', {
-                                maximumFractionDigits: 3,
-                              })}{' '}
-                              kg
-                            </div>
-                          )}
-                        </>
-                      )}
-                    </div>
-
+                  <div className="border-t border-dashed border-[#DCE6EA] pt-3">
                     {/* Supplier inputs (collapsible + PCS/Kg pricing mode) */}
-                    <div className="mt-3 space-y-2.5 border-t border-dashed border-[#DCE6EA] pt-3">
+                    <div className="space-y-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2.5">
                           <span className="text-[11px] font-semibold text-[#556877]">
@@ -725,27 +833,15 @@ export function QuotationItemsSection({
                               <label className="block text-[11px] font-medium text-[#556877]">
                                 Số lượng
                               </label>
-                              <input
-                                type="text"
+                              <FormulaInput
                                 placeholder={
                                   item.quantity ? formatDotsInteger(item.quantity) : '0'
                                 }
                                 value={supplierQtyDisplayValue}
-                                onChange={(e) => {
-                                  const raw = e.target.value;
-                                  if (!raw.trim()) {
-                                    onUpdateItem(item.id, { supplierQty: '' });
-                                  } else if (hasFormulaSyntax(raw)) {
-                                    onUpdateItem(item.id, { supplierQty: raw });
-                                  } else {
-                                    onUpdateItem(item.id, {
-                                      supplierQty: formatPlainNumberInput(
-                                        raw,
-                                        supplierQtyDisplayValue
-                                      ),
-                                    });
-                                  }
-                                }}
+                                onClear={() => onUpdateItem(item.id, { supplierQty: '' })}
+                                onChangeValue={(next) =>
+                                  onUpdateItem(item.id, { supplierQty: next })
+                                }
                                 className={`mt-1 h-9 w-full rounded border px-2 text-right font-mono text-sm text-[#16232E] tabular-nums placeholder:text-[#8496A4] focus:bg-white focus:outline-none ${
                                   supplierQtyEval.error
                                     ? 'border-[#C93B2B] bg-[#FDF2F0]'
@@ -796,14 +892,26 @@ export function QuotationItemsSection({
                                     </button>
                                   )}
                               </div>
-                              <input
-                                type="text"
-                                inputMode="decimal"
-                                placeholder={supplierCalc.weightState.autoWeightStr || '1'}
+                              <FormulaInput
+                                placeholder={supplierCalc.weightState.autoWeightStr || 'VD: 2,5 hoặc =1.2*3'}
                                 value={supplierCalc.weightState.displayValue}
-                                onChange={(e) =>
+                                onFocus={() => {
+                                  if (!item.supplierWeightManual) {
+                                    onUpdateItem(item.id, {
+                                      supplierWeight: '',
+                                      supplierWeightManual: true,
+                                    });
+                                  }
+                                }}
+                                onChangeValue={(nextVal) =>
                                   onUpdateItem(item.id, {
-                                    supplierWeight: e.target.value,
+                                    supplierWeight: nextVal,
+                                    supplierWeightManual: true,
+                                  })
+                                }
+                                onClear={() =>
+                                  onUpdateItem(item.id, {
+                                    supplierWeight: '',
                                     supplierWeightManual: true,
                                   })
                                 }
@@ -818,33 +926,37 @@ export function QuotationItemsSection({
                                     });
                                   }
                                 }}
-                                className="mt-1 h-9 w-full rounded border border-[#DCE6EA] bg-[#F6FAFB] px-2.5 text-right font-mono text-sm text-[#16232E] tabular-nums placeholder:text-[#8496A4] focus:border-[#0F8C7D] focus:bg-white focus:outline-none"
+                                className={`mt-1 h-9 w-full rounded border px-2.5 text-right font-mono text-sm text-[#16232E] tabular-nums placeholder:font-sans placeholder:text-[#8496A4] focus:bg-white focus:outline-none ${
+                                  supplierCalc.weightState.formulaEval.error
+                                    ? 'border-[#C93B2B] bg-[#FDF2F0]'
+                                    : 'border-[#DCE6EA] bg-[#F6FAFB] focus:border-[#0F8C7D]'
+                                }`}
                               />
+                              {supplierCalc.weightState.formulaEval.error ? (
+                                <p className="mt-0.5 text-[10px] font-medium text-[#C93B2B]">
+                                  {supplierCalc.weightState.formulaEval.error}
+                                </p>
+                              ) : (
+                                supplierCalc.weightState.formulaEval.isFormula &&
+                                supplierCalc.weightState.formulaEval.value !== null && (
+                                  <p className="mt-0.5 text-right font-mono text-[10px] font-medium text-[#0F8C7D] tabular-nums">
+                                    = {formatAutoWeightInput(supplierCalc.weightState.formulaEval.value)} kg
+                                  </p>
+                                )
+                              )}
                             </div>
 
                             <div className="lg:col-span-3">
                               <label className="block text-[11px] font-medium text-[#556877]">
                                 Đơn giá NCC ({supplierCalc.mode === 'kg' ? 'theo Kg' : 'theo PCS'})
                               </label>
-                              <input
-                                type="text"
+                              <FormulaInput
                                 placeholder="VD: 500.000 hoặc =450000*1.1"
                                 value={supplierPriceDisplayValue}
-                                onChange={(e) => {
-                                  const raw = e.target.value;
-                                  if (!raw.trim()) {
-                                    onUpdateItem(item.id, { supplierPriceInput: '' });
-                                  } else if (hasFormulaSyntax(raw)) {
-                                    onUpdateItem(item.id, { supplierPriceInput: raw });
-                                  } else {
-                                    onUpdateItem(item.id, {
-                                      supplierPriceInput: formatPlainNumberInput(
-                                        raw,
-                                        supplierPriceDisplayValue
-                                      ),
-                                    });
-                                  }
-                                }}
+                                onClear={() => onUpdateItem(item.id, { supplierPriceInput: '' })}
+                                onChangeValue={(next) =>
+                                  onUpdateItem(item.id, { supplierPriceInput: next })
+                                }
                                 className={`mt-1 h-9 w-full rounded border px-2.5 text-right font-mono text-sm text-[#16232E] tabular-nums placeholder:font-sans placeholder:text-[#8496A4] focus:bg-white focus:outline-none ${
                                   supplierEval.error
                                     ? 'border-[#C93B2B] bg-[#FDF2F0]'
@@ -922,17 +1034,65 @@ export function QuotationItemsSection({
         </button>
       </div>
 
-      <div>
-        <label htmlFor="quote-notes" className="block text-xs font-medium text-[#556877]">
-          Ghi chú &amp; điều khoản thanh toán
-        </label>
-        <textarea
-          id="quote-notes"
-          rows={3}
-          value={draft.notes}
-          onChange={(e) => onUpdateDraft((prev) => ({ ...prev, notes: e.target.value }))}
-          className="mt-1.5 w-full rounded-md border border-[#DCE6EA] bg-white px-3 py-2 text-sm text-[#16232E] focus:border-[#0F8C7D] focus:outline-none"
-        />
+      <div className="rounded-lg border border-[#DCE6EA] bg-[#F6FAFB] px-3.5 py-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0 flex-1">
+            <span className="block text-xs font-semibold text-[#16232E]">
+              Ghi chú &amp; điều khoản thanh toán
+            </span>
+            {!notesOpen && (
+              <div className="mt-1 space-y-1 text-xs leading-relaxed text-[#556877]">
+                {draft.highlightNotes?.trim() ? (
+                  <p className="whitespace-pre-line font-medium text-[#DC2626]">
+                    {draft.highlightNotes.trim()}
+                  </p>
+                ) : null}
+                {draft.notes?.trim() ? (
+                  <p className="whitespace-pre-line text-[#16232E]">{draft.notes.trim()}</p>
+                ) : !draft.highlightNotes?.trim() ? (
+                  <p className="text-[#8496A4]">Chưa nhập nội dung</p>
+                ) : null}
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setNotesOpen((v) => !v)}
+            aria-expanded={notesOpen}
+            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border border-[#DCE6EA] bg-white px-2.5 text-xs font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] whitespace-nowrap"
+          >
+            <span>{notesOpen ? 'Thu gọn' : 'Chỉnh sửa'}</span>
+            {notesOpen ? (
+              <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+          </button>
+        </div>
+
+        {notesOpen && (
+          <div className="mt-2.5 space-y-2">
+            <textarea
+              id="quote-highlight-notes"
+              aria-label="Ghi chú tô đỏ trong bản PDF"
+              rows={2}
+              placeholder="Phần ghi chú trong bảng này sẽ được tô đỏ trong bản PDF"
+              value={draft.highlightNotes ?? ''}
+              onChange={(e) =>
+                onUpdateDraft((prev) => ({ ...prev, highlightNotes: e.target.value }))
+              }
+              className="w-full rounded-md border border-[#E8B4AE] bg-white px-3 py-2 text-sm text-[#DC2626] placeholder:text-[#C93B2B]/70 focus:border-[#C93B2B] focus:outline-none"
+            />
+            <textarea
+              id="quote-notes"
+              aria-label="Ghi chú & điều khoản thanh toán"
+              rows={3}
+              value={draft.notes}
+              onChange={(e) => onUpdateDraft((prev) => ({ ...prev, notes: e.target.value }))}
+              className="w-full rounded-md border border-[#DCE6EA] bg-white px-3 py-2 text-sm text-[#16232E] focus:border-[#0F8C7D] focus:outline-none"
+            />
+          </div>
+        )}
       </div>
 
       {showMaterialAndNcc && duplicateModal &&
@@ -958,7 +1118,7 @@ export function QuotationItemsSection({
             >
               <div
                 onClick={(e) => e.stopPropagation()}
-                className="flex max-h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-[#E6DBBA] bg-white shadow-2xl"
+                className="flex max-h-[85vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-[#E6DBBA] bg-white shadow-2xl"
               >
                 <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#E6DBBA] bg-[#F7F2E3] px-5 py-3.5">
                   <div className="min-w-0 flex-1">
@@ -1013,20 +1173,20 @@ export function QuotationItemsSection({
                       >
                         <div className="space-y-2.5">
                           {/* Row 1: Ngày báo giá | Số báo giá | Tên công ty */}
-                          <div className="grid gap-x-4 gap-y-2 sm:grid-cols-[110px_190px_minmax(0,1fr)]">
-                            <div>
+                          <div className="grid gap-x-5 gap-y-2 sm:grid-cols-[115px_minmax(240px,1fr)_minmax(0,1.7fr)]">
+                            <div className="min-w-0">
                               <span className="block text-[10px] font-medium text-[#84724E]">
                                 Ngày báo giá
                               </span>
-                              <span className="font-mono font-semibold text-[#16232E] tabular-nums">
+                              <span className="block font-mono font-semibold text-[#16232E] tabular-nums">
                                 {record.quoteDate || '—'}
                               </span>
                             </div>
-                            <div>
+                            <div className="min-w-0">
                               <span className="block text-[10px] font-medium text-[#84724E]">
                                 Số báo giá
                               </span>
-                              <span className="font-mono font-semibold text-[#0C7568]">
+                              <span className="block break-words font-mono font-semibold text-[#0C7568]">
                                 {record.quoteNumber || '—'}
                               </span>
                             </div>
@@ -1034,14 +1194,14 @@ export function QuotationItemsSection({
                               <span className="block text-[10px] font-medium text-[#84724E]">
                                 Tên công ty
                               </span>
-                              <span className="font-semibold text-[#16232E]">
+                              <span className="block break-words font-semibold text-[#16232E]">
                                 {record.customerName || '—'}
                               </span>
                             </div>
                           </div>
 
-                          {/* Row 2: Tên hạng mục | ĐVT | Số lượng | Đơn giá | Thuế VAT */}
-                          <div className="grid gap-x-4 gap-y-2 border-t border-[#F0E8D2] pt-2 sm:grid-cols-[minmax(0,1fr)_68px_84px_112px_130px]">
+                          {/* Row 2: Tên hạng mục | Số lượng | ĐVT | Đơn giá | Thuế VAT */}
+                          <div className="grid gap-x-5 gap-y-2 border-t border-[#F0E8D2] pt-2 sm:grid-cols-[minmax(0,1fr)_96px_72px_124px_140px]">
                             <div className="min-w-0">
                               <span className="block text-[10px] font-medium text-[#84724E]">
                                 Tên hạng mục
@@ -1052,18 +1212,18 @@ export function QuotationItemsSection({
                             </div>
                             <div>
                               <span className="block text-[10px] font-medium text-[#84724E]">
-                                ĐVT
-                              </span>
-                              <span className="font-medium text-[#16232E]">
-                                {record.unit || '—'}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="block text-[10px] font-medium text-[#84724E]">
                                 Số lượng
                               </span>
                               <span className="font-mono font-semibold text-[#16232E] tabular-nums">
                                 {record.quantity || '—'}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="block text-[10px] font-medium text-[#84724E]">
+                                ĐVT
+                              </span>
+                              <span className="font-medium text-[#16232E]">
+                                {record.unit || '—'}
                               </span>
                             </div>
                             <div>
@@ -1085,7 +1245,7 @@ export function QuotationItemsSection({
                           </div>
 
                           {/* Row 3: NCC | Số lượng | Trọng lượng/PCS | Đơn giá NCC */}
-                          <div className="grid gap-x-4 gap-y-2 border-t border-[#F0E8D2] pt-2 sm:grid-cols-[minmax(0,1fr)_96px_124px_185px]">
+                          <div className="grid gap-x-5 gap-y-2 border-t border-[#F0E8D2] pt-2 sm:grid-cols-[minmax(0,1fr)_104px_132px_200px]">
                             <div className="min-w-0">
                               <span className="block text-[10px] font-medium text-[#84724E]">
                                 NCC

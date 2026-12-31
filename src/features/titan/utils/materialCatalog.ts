@@ -1,3 +1,5 @@
+import { parseVietnameseNumberLiteral } from './priceFormula';
+
 export const DEFAULT_MATERIAL_GRADES: readonly string[] = [
   '201',
   '301',
@@ -62,6 +64,16 @@ const CUSTOM_SHAPES_KEY = 'alu_custom_material_shapes_v1';
 const CUSTOM_UNITS_KEY = 'alu_custom_material_units_v1';
 const CUSTOM_SHAPE_DIMS_KEY = 'alu_custom_shape_dims_v1';
 const CUSTOM_GRADE_DENSITIES_KEY = 'alu_custom_grade_densities_v1';
+const GRADE_DISPLAY_NAMES_KEY = 'alu_grade_display_names_v1';
+const SHAPE_DISPLAY_NAMES_KEY = 'alu_shape_display_names_v1';
+const SHAPE_DEFAULT_UNITS_KEY = 'alu_shape_default_units_v1';
+const DIM_DISPLAY_NAMES_KEY = 'alu_dim_display_names_v1';
+const DELETED_GRADES_KEY = 'alu_deleted_material_grades_v1';
+const DELETED_SHAPES_KEY = 'alu_deleted_material_shapes_v1';
+const RECENT_GRADES_KEY = 'alu_recent_material_grades_v1';
+const RECENT_SHAPES_KEY = 'alu_recent_material_shapes_v1';
+const RECENT_UNITS_KEY = 'alu_recent_material_units_v1';
+const MAX_RECENT_CATALOG_ITEMS = 100;
 
 /** Sort catalog items with 0-9 numeric entries first, then ABC (Vietnamese natural order). */
 export function sortCatalogItems(items: readonly string[]): string[] {
@@ -75,6 +87,103 @@ export function sortCatalogItems(items: readonly string[]): string[] {
     }
     return aTrim.localeCompare(bTrim, 'vi', { numeric: true, sensitivity: 'base' });
   });
+}
+
+function sortItemsByRecent(
+  items: readonly string[],
+  recentKeys: readonly string[],
+  normalizeKey: (value: string) => string
+): string[] {
+  if (recentKeys.length === 0) {
+    return sortCatalogItems(items);
+  }
+  const rank = new Map<string, number>();
+  recentKeys.forEach((k, idx) => {
+    if (k && !rank.has(k)) rank.set(k, idx);
+  });
+  const recent: string[] = [];
+  const rest: string[] = [];
+  for (const item of items) {
+    if (rank.has(normalizeKey(item))) {
+      recent.push(item);
+    } else {
+      rest.push(item);
+    }
+  }
+  recent.sort((a, b) => (rank.get(normalizeKey(a)) ?? 0) - (rank.get(normalizeKey(b)) ?? 0));
+  return [...recent, ...sortCatalogItems(rest)];
+}
+
+export function loadRecentMaterialGrades(): string[] {
+  return readStringList(RECENT_GRADES_KEY).map(normalizeGradeKey).filter(Boolean);
+}
+
+export function recordRecentMaterialGrade(grade: string): string[] {
+  const normKey = normalizeGradeKey(grade);
+  const current = loadRecentMaterialGrades();
+  if (!normKey) return current;
+  const next = [normKey, ...current.filter((k) => k !== normKey)].slice(
+    0,
+    MAX_RECENT_CATALOG_ITEMS
+  );
+  saveStringList(RECENT_GRADES_KEY, next);
+  return next;
+}
+
+function removeRecentMaterialGrade(grade: string): void {
+  const normKey = normalizeGradeKey(grade);
+  if (!normKey) return;
+  const current = loadRecentMaterialGrades();
+  const next = current.filter((k) => k !== normKey);
+  if (next.length !== current.length) {
+    saveStringList(RECENT_GRADES_KEY, next);
+  }
+}
+
+export function loadRecentMaterialShapes(): string[] {
+  return readStringList(RECENT_SHAPES_KEY).map(normalizeShapeKey).filter(Boolean);
+}
+
+export function recordRecentMaterialShape(shape: string): string[] {
+  const normKey = normalizeShapeKey(shape);
+  const current = loadRecentMaterialShapes();
+  if (!normKey) return current;
+  const next = [normKey, ...current.filter((k) => k !== normKey)].slice(
+    0,
+    MAX_RECENT_CATALOG_ITEMS
+  );
+  saveStringList(RECENT_SHAPES_KEY, next);
+  return next;
+}
+
+function removeRecentMaterialShape(shape: string): void {
+  const normKey = normalizeShapeKey(shape);
+  if (!normKey) return;
+  const current = loadRecentMaterialShapes();
+  const next = current.filter((k) => k !== normKey);
+  if (next.length !== current.length) {
+    saveStringList(RECENT_SHAPES_KEY, next);
+  }
+}
+
+export function normalizeUnitKey(unit?: string): string {
+  return (unit ?? '').normalize('NFC').trim().toLocaleLowerCase('vi').replace(/\s+/g, ' ');
+}
+
+export function loadRecentMaterialUnits(): string[] {
+  return readStringList(RECENT_UNITS_KEY).map(normalizeUnitKey).filter(Boolean);
+}
+
+export function recordRecentMaterialUnit(unit: string): string[] {
+  const normKey = normalizeUnitKey(unit);
+  const current = loadRecentMaterialUnits();
+  if (!normKey || normKey === 'kg') return current;
+  const next = [normKey, ...current.filter((k) => k !== normKey && k !== 'kg')].slice(
+    0,
+    MAX_RECENT_CATALOG_ITEMS
+  );
+  saveStringList(RECENT_UNITS_KEY, next);
+  return next;
 }
 
 export interface DimensionField {
@@ -102,6 +211,272 @@ function saveStringList(key: string, values: string[]): void {
   } catch {
     // Ignore storage quota / privacy mode errors
   }
+}
+
+function readStringMap(key: string): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.trim().length > 0) {
+        out[k] = v.trim();
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveStringMap(key: string, map: Record<string, string>): void {
+  const cleaned: Record<string, string> = {};
+  for (const [k, v] of Object.entries(map)) {
+    const trimmed = v.trim();
+    if (k.trim() && trimmed) {
+      cleaned[k] = trimmed;
+    }
+  }
+  try {
+    window.localStorage.setItem(key, JSON.stringify(cleaned));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+export function normalizeDimKey(dimKey?: string): string {
+  return (dimKey ?? '').normalize('NFC').trim().toLocaleLowerCase('vi').replace(/\s+/g, ' ');
+}
+
+export function loadGradeDisplayNamesMap(): Record<string, string> {
+  return readStringMap(GRADE_DISPLAY_NAMES_KEY);
+}
+
+export function saveGradeDisplayNamesMap(map: Record<string, string>): void {
+  const normalized: Record<string, string> = {};
+  for (const [k, v] of Object.entries(map)) {
+    const nk = normalizeGradeKey(k);
+    if (nk && v.trim()) normalized[nk] = v.trim();
+  }
+  saveStringMap(GRADE_DISPLAY_NAMES_KEY, normalized);
+}
+
+export function saveGradeDisplayName(grade: string, displayName: string): void {
+  const nk = normalizeGradeKey(grade);
+  if (!nk) return;
+  const map = loadGradeDisplayNamesMap();
+  const trimmed = displayName.trim();
+  if (trimmed) {
+    map[nk] = trimmed;
+  } else {
+    delete map[nk];
+  }
+  saveStringMap(GRADE_DISPLAY_NAMES_KEY, map);
+}
+
+export function loadShapeDisplayNamesMap(): Record<string, string> {
+  return readStringMap(SHAPE_DISPLAY_NAMES_KEY);
+}
+
+export function saveShapeDisplayNamesMap(map: Record<string, string>): void {
+  const normalized: Record<string, string> = {};
+  for (const [k, v] of Object.entries(map)) {
+    const nk = normalizeShapeKey(k);
+    if (nk && v.trim()) normalized[nk] = v.trim();
+  }
+  saveStringMap(SHAPE_DISPLAY_NAMES_KEY, normalized);
+}
+
+export function saveShapeDisplayName(shape: string, displayName: string): void {
+  const nk = normalizeShapeKey(shape);
+  if (!nk) return;
+  const map = loadShapeDisplayNamesMap();
+  const trimmed = displayName.trim();
+  if (trimmed) {
+    map[nk] = trimmed;
+  } else {
+    delete map[nk];
+  }
+  saveStringMap(SHAPE_DISPLAY_NAMES_KEY, map);
+}
+
+export function loadShapeDefaultUnitsMap(): Record<string, string> {
+  return readStringMap(SHAPE_DEFAULT_UNITS_KEY);
+}
+
+export function saveShapeDefaultUnitsMap(map: Record<string, string>): void {
+  const normalized: Record<string, string> = {};
+  for (const [k, v] of Object.entries(map)) {
+    const nk = normalizeShapeKey(k);
+    if (nk && v.trim()) normalized[nk] = v.trim();
+  }
+  saveStringMap(SHAPE_DEFAULT_UNITS_KEY, normalized);
+}
+
+export function saveShapeDefaultUnit(shape: string, unit: string): void {
+  const nk = normalizeShapeKey(shape);
+  if (!nk) return;
+  const map = loadShapeDefaultUnitsMap();
+  const trimmed = unit.trim();
+  if (trimmed) {
+    map[nk] = trimmed;
+  } else {
+    delete map[nk];
+  }
+  saveStringMap(SHAPE_DEFAULT_UNITS_KEY, map);
+}
+
+export function getDefaultUnitForShape(shape?: string): string {
+  const nk = normalizeShapeKey(shape);
+  if (!nk) return '';
+  return loadShapeDefaultUnitsMap()[nk] ?? '';
+}
+
+function readRawStringMap(key: string): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.length > 0) {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveRawStringMap(key: string, map: Record<string, string>): void {
+  const cleaned: Record<string, string> = {};
+  for (const [k, v] of Object.entries(map)) {
+    if (k.trim() && v.length > 0) {
+      cleaned[k] = v;
+    }
+  }
+  try {
+    window.localStorage.setItem(key, JSON.stringify(cleaned));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+export function loadDimDisplayNamesMap(): Record<string, string> {
+  return readRawStringMap(DIM_DISPLAY_NAMES_KEY);
+}
+
+export function buildShapeDimDisplayKey(shape: string, dimKey: string): string {
+  return `${normalizeShapeKey(shape)}::${normalizeDimKey(dimKey)}`;
+}
+
+export function getDimDisplayName(
+  shape: string | undefined,
+  dimKey: string,
+  dimLabel: string | undefined,
+  dimDisplayNames?: Record<string, string>
+): string {
+  const dimMap = dimDisplayNames ?? loadDimDisplayNamesMap();
+  const nk = normalizeDimKey(dimKey);
+  const nl = normalizeDimKey(dimLabel);
+  if (shape) {
+    const sk = normalizeShapeKey(shape);
+    if (sk) {
+      const scopedByKey = nk ? `${sk}::${nk}` : '';
+      if (scopedByKey && Object.prototype.hasOwnProperty.call(dimMap, scopedByKey)) {
+        return dimMap[scopedByKey] ?? '';
+      }
+      const scopedByLabel = nl ? `${sk}::${nl}` : '';
+      if (scopedByLabel && Object.prototype.hasOwnProperty.call(dimMap, scopedByLabel)) {
+        return dimMap[scopedByLabel] ?? '';
+      }
+    }
+  }
+  if (nk && Object.prototype.hasOwnProperty.call(dimMap, nk)) {
+    return dimMap[nk] ?? '';
+  }
+  if (nl && Object.prototype.hasOwnProperty.call(dimMap, nl)) {
+    return dimMap[nl] ?? '';
+  }
+  return '';
+}
+
+export function saveDimDisplayNamesMap(map: Record<string, string>): void {
+  const normalized: Record<string, string> = {};
+  for (const [k, v] of Object.entries(map)) {
+    if (v.length === 0) continue;
+    if (k.includes('::')) {
+      const [shapePart = '', dimPart = ''] = k.split('::');
+      const ns = normalizeShapeKey(shapePart);
+      const nd = normalizeDimKey(dimPart);
+      if (ns && nd) normalized[`${ns}::${nd}`] = v;
+    } else {
+      const nk = normalizeDimKey(k);
+      if (nk) normalized[nk] = v;
+    }
+  }
+  saveRawStringMap(DIM_DISPLAY_NAMES_KEY, normalized);
+}
+
+export function deleteShapeDimDisplayNames(shape: string): void {
+  const sk = normalizeShapeKey(shape);
+  if (!sk) return;
+  const prefix = `${sk}::`;
+  const map = loadDimDisplayNamesMap();
+  let changed = false;
+  for (const k of Object.keys(map)) {
+    if (k.startsWith(prefix)) {
+      delete map[k];
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveRawStringMap(DIM_DISPLAY_NAMES_KEY, map);
+  }
+}
+
+export function deleteCustomGradeDensity(grade: string): void {
+  const normKey = normalizeGradeKey(grade);
+  if (!normKey) return;
+  const map = loadCustomGradeDensitiesMap();
+  if (map[normKey] === undefined) return;
+  delete map[normKey];
+  try {
+    window.localStorage.setItem(CUSTOM_GRADE_DENSITIES_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+export function saveDimDisplayName(dimKey: string, displayName: string): void {
+  const nk = dimKey.includes('::')
+    ? (() => {
+        const [shapePart = '', dimPart = ''] = dimKey.split('::');
+        const ns = normalizeShapeKey(shapePart);
+        const nd = normalizeDimKey(dimPart);
+        return ns && nd ? `${ns}::${nd}` : '';
+      })()
+    : normalizeDimKey(dimKey);
+  if (!nk) return;
+  const map = loadDimDisplayNamesMap();
+  if (displayName.length > 0) {
+    map[nk] = displayName;
+  } else {
+    delete map[nk];
+  }
+  saveRawStringMap(DIM_DISPLAY_NAMES_KEY, map);
+}
+
+export function loadDeletedGradeKeys(): string[] {
+  return readStringList(DELETED_GRADES_KEY).map(normalizeGradeKey).filter(Boolean);
+}
+
+export function loadDeletedShapeKeys(): string[] {
+  return readStringList(DELETED_SHAPES_KEY).map(normalizeShapeKey).filter(Boolean);
 }
 
 export function loadCustomShapeDimsMap(): Record<string, DimensionField[]> {
@@ -167,6 +542,12 @@ export interface CustomCatalogSnapshot {
   shapes: string[];
   shapeDims: Record<string, DimensionField[]>;
   units?: string[];
+  gradeDisplayNames?: Record<string, string>;
+  shapeDisplayNames?: Record<string, string>;
+  shapeDefaultUnits?: Record<string, string>;
+  dimDisplayNames?: Record<string, string>;
+  deletedGrades?: string[];
+  deletedShapes?: string[];
 }
 
 export function loadCustomGradeDensitiesMap(): Record<string, number> {
@@ -194,12 +575,17 @@ export function getCustomCatalogSnapshot(): CustomCatalogSnapshot {
     shapes: sortCatalogItems(readStringList(CUSTOM_SHAPES_KEY)),
     shapeDims: loadCustomShapeDimsMap(),
     units: sortCatalogItems(readStringList(CUSTOM_UNITS_KEY)),
+    gradeDisplayNames: loadGradeDisplayNamesMap(),
+    shapeDisplayNames: loadShapeDisplayNamesMap(),
+    shapeDefaultUnits: loadShapeDefaultUnitsMap(),
+    dimDisplayNames: loadDimDisplayNamesMap(),
+    deletedGrades: loadDeletedGradeKeys(),
+    deletedShapes: loadDeletedShapeKeys(),
   };
 }
 
 export function getFullCatalogSnapshot(): CustomCatalogSnapshot {
-  const customGrades = readStringList(CUSTOM_GRADES_KEY);
-  const grades = mergeUniqueCaseInsensitive(DEFAULT_MATERIAL_GRADES, customGrades);
+  const grades = loadMaterialGrades();
 
   const gradeDensities: Record<string, number> = {};
   for (const [k, v] of Object.entries(DEFAULT_MATERIAL_DENSITIES)) {
@@ -212,8 +598,7 @@ export function getFullCatalogSnapshot(): CustomCatalogSnapshot {
     }
   }
 
-  const customShapes = readStringList(CUSTOM_SHAPES_KEY);
-  const shapes = mergeUniqueCaseInsensitive(DEFAULT_MATERIAL_SHAPES, customShapes);
+  const shapes = loadMaterialShapes();
 
   const shapeDims: Record<string, DimensionField[]> = {};
   for (const shape of DEFAULT_MATERIAL_SHAPES) {
@@ -236,11 +621,17 @@ export function getFullCatalogSnapshot(): CustomCatalogSnapshot {
   );
 
   return {
-    grades: sortCatalogItems(grades),
+    grades,
     gradeDensities,
-    shapes: sortCatalogItems(shapes),
+    shapes,
     shapeDims,
     units,
+    gradeDisplayNames: loadGradeDisplayNamesMap(),
+    shapeDisplayNames: loadShapeDisplayNamesMap(),
+    shapeDefaultUnits: loadShapeDefaultUnitsMap(),
+    dimDisplayNames: loadDimDisplayNamesMap(),
+    deletedGrades: loadDeletedGradeKeys(),
+    deletedShapes: loadDeletedShapeKeys(),
   };
 }
 
@@ -324,24 +715,119 @@ export function mergeCustomCatalogSnapshot(remote: CustomCatalogSnapshot): {
     mergedUnits.filter((u) => !defaultUnitSet.has(u.toLocaleLowerCase('vi')))
   );
 
+  if (remote.gradeDisplayNames && typeof remote.gradeDisplayNames === 'object') {
+    const localMap = loadGradeDisplayNamesMap();
+    const mergedMap: Record<string, string> = { ...localMap };
+    for (const [k, v] of Object.entries(remote.gradeDisplayNames)) {
+      const nk = normalizeGradeKey(k);
+      if (nk && typeof v === 'string' && v.trim() && !mergedMap[nk]) {
+        mergedMap[nk] = v.trim();
+      }
+    }
+    saveStringMap(GRADE_DISPLAY_NAMES_KEY, mergedMap);
+  }
+
+  if (remote.shapeDisplayNames && typeof remote.shapeDisplayNames === 'object') {
+    const localMap = loadShapeDisplayNamesMap();
+    const mergedMap: Record<string, string> = { ...localMap };
+    for (const [k, v] of Object.entries(remote.shapeDisplayNames)) {
+      const nk = normalizeShapeKey(k);
+      if (nk && typeof v === 'string' && v.trim() && !mergedMap[nk]) {
+        mergedMap[nk] = v.trim();
+      }
+    }
+    saveStringMap(SHAPE_DISPLAY_NAMES_KEY, mergedMap);
+  }
+
+  if (remote.shapeDefaultUnits && typeof remote.shapeDefaultUnits === 'object') {
+    const localMap = loadShapeDefaultUnitsMap();
+    const mergedMap: Record<string, string> = { ...localMap };
+    for (const [k, v] of Object.entries(remote.shapeDefaultUnits)) {
+      const nk = normalizeShapeKey(k);
+      if (nk && typeof v === 'string' && v.trim() && !mergedMap[nk]) {
+        mergedMap[nk] = v.trim();
+      }
+    }
+    saveStringMap(SHAPE_DEFAULT_UNITS_KEY, mergedMap);
+  }
+
+  if (remote.dimDisplayNames && typeof remote.dimDisplayNames === 'object') {
+    let hasLocalConfig = false;
+    try {
+      hasLocalConfig = window.localStorage.getItem(DIM_DISPLAY_NAMES_KEY) !== null;
+    } catch {
+      hasLocalConfig = false;
+    }
+    const localMap = loadDimDisplayNamesMap();
+    const localHasScoped = Object.keys(localMap).some((k) => k.includes('::'));
+    const mergedMap: Record<string, string> = { ...localMap };
+    for (const [k, v] of Object.entries(remote.dimDisplayNames)) {
+      const isScoped = k.includes('::');
+      if (!isScoped && (localHasScoped || hasLocalConfig)) continue;
+      const nk = isScoped
+        ? (() => {
+            const [shapePart = '', dimPart = ''] = k.split('::');
+            const ns = normalizeShapeKey(shapePart);
+            const nd = normalizeDimKey(dimPart);
+            return ns && nd ? `${ns}::${nd}` : '';
+          })()
+        : normalizeDimKey(k);
+      if (nk && typeof v === 'string' && v.length > 0 && !Object.prototype.hasOwnProperty.call(mergedMap, nk)) {
+        mergedMap[nk] = v;
+      }
+    }
+    saveRawStringMap(DIM_DISPLAY_NAMES_KEY, mergedMap);
+  }
+
+  if (Array.isArray(remote.deletedGrades) && remote.deletedGrades.length > 0) {
+    const mergedDeleted = Array.from(
+      new Set([...loadDeletedGradeKeys(), ...remote.deletedGrades.map(normalizeGradeKey).filter(Boolean)])
+    );
+    saveStringList(DELETED_GRADES_KEY, mergedDeleted);
+  }
+
+  if (Array.isArray(remote.deletedShapes) && remote.deletedShapes.length > 0) {
+    const mergedDeleted = Array.from(
+      new Set([...loadDeletedShapeKeys(), ...remote.deletedShapes.map(normalizeShapeKey).filter(Boolean)])
+    );
+    saveStringList(DELETED_SHAPES_KEY, mergedDeleted);
+  }
+
   return {
-    grades: sortCatalogItems(mergedGrades),
-    shapes: sortCatalogItems(mergedShapes),
+    grades: loadMaterialGrades(),
+    shapes: loadMaterialShapes(),
   };
 }
 
-function saveCustomGradeDensity(grade: string, densityInput?: string | number): void {
+function saveCustomGradeDensity(grade: string, densityInput?: string | number): boolean {
   const normKey = normalizeGradeKey(grade);
-  if (!normKey) return;
+  if (!normKey) return false;
   const parsed = parseDimNumber(densityInput);
-  if (parsed === null) return;
+  if (parsed === null) return false;
   const map = loadCustomGradeDensitiesMap();
+  if (map[normKey] !== undefined && Math.abs(map[normKey] - parsed) <= 1e-9) {
+    return false;
+  }
   map[normKey] = parsed;
   try {
     window.localStorage.setItem(CUSTOM_GRADE_DENSITIES_KEY, JSON.stringify(map));
+    return true;
   } catch {
-    // Ignore storage quota / privacy mode errors
+    return false;
   }
+}
+
+/** Update (or override) the default density for any built-in or custom grade. Returns true if changed. */
+export function overrideGradeDensity(grade: string, densityInput: string | number): boolean {
+  const normKey = normalizeGradeKey(grade);
+  if (!normKey) return false;
+  const parsed = parseDimNumber(densityInput);
+  if (parsed === null) return false;
+  const currentDefault = getDefaultDensityForGrade(grade);
+  if (currentDefault !== null && Math.abs(currentDefault - parsed) <= 1e-9) {
+    return false;
+  }
+  return saveCustomGradeDensity(grade, parsed);
 }
 
 function mergeUniqueCaseInsensitive(defaults: readonly string[], customs: string[]): string[] {
@@ -359,61 +845,146 @@ function mergeUniqueCaseInsensitive(defaults: readonly string[], customs: string
 }
 
 export function loadMaterialGrades(): string[] {
+  const deleted = new Set(loadDeletedGradeKeys());
   return sortCatalogItems(
-    mergeUniqueCaseInsensitive(DEFAULT_MATERIAL_GRADES, readStringList(CUSTOM_GRADES_KEY))
+    mergeUniqueCaseInsensitive(DEFAULT_MATERIAL_GRADES, readStringList(CUSTOM_GRADES_KEY)).filter(
+      (g) => !deleted.has(normalizeGradeKey(g))
+    )
   );
 }
 
-export function addCustomMaterialGrade(raw: string, densityInput?: string | number): string[] {
-  const trimmed = raw.trim();
-  const currentCustoms = readStringList(CUSTOM_GRADES_KEY);
-  if (!trimmed) {
-    return sortCatalogItems(
-      mergeUniqueCaseInsensitive(DEFAULT_MATERIAL_GRADES, currentCustoms)
-    );
+export function loadMaterialGradesByRecent(): string[] {
+  return sortItemsByRecent(loadMaterialGrades(), loadRecentMaterialGrades(), normalizeGradeKey);
+}
+
+export function deleteMaterialGrade(grade: string): string[] {
+  const normKey = normalizeGradeKey(grade);
+  if (!normKey) return loadMaterialGrades();
+  const isBuiltIn = DEFAULT_MATERIAL_GRADES.some((g) => normalizeGradeKey(g) === normKey);
+  if (isBuiltIn) {
+    const deleted = new Set(loadDeletedGradeKeys());
+    deleted.add(normKey);
+    saveStringList(DELETED_GRADES_KEY, Array.from(deleted));
   }
-  const merged = sortCatalogItems(
+  const nextCustoms = readStringList(CUSTOM_GRADES_KEY).filter(
+    (g) => normalizeGradeKey(g) !== normKey
+  );
+  saveStringList(CUSTOM_GRADES_KEY, nextCustoms);
+  saveGradeDisplayName(grade, '');
+  deleteCustomGradeDensity(grade);
+  removeRecentMaterialGrade(grade);
+  return loadMaterialGrades();
+}
+
+export function addCustomMaterialGrade(
+  raw: string,
+  densityInput?: string | number,
+  displayName?: string
+): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return loadMaterialGrades();
+  }
+  const normKey = normalizeGradeKey(trimmed);
+  const deleted = loadDeletedGradeKeys().filter((k) => k !== normKey);
+  saveStringList(DELETED_GRADES_KEY, deleted);
+
+  const currentCustoms = readStringList(CUSTOM_GRADES_KEY);
+  const mergedAll = sortCatalogItems(
     mergeUniqueCaseInsensitive(DEFAULT_MATERIAL_GRADES, [...currentCustoms, trimmed])
   );
-  const defaultSet = new Set(DEFAULT_MATERIAL_GRADES.map((g) => g.toLocaleLowerCase('vi')));
-  const nextCustoms = merged.filter((g) => !defaultSet.has(g.toLocaleLowerCase('vi')));
+  const defaultSet = new Set(DEFAULT_MATERIAL_GRADES.map((g) => normalizeGradeKey(g)));
+  const nextCustoms = mergedAll.filter((g) => !defaultSet.has(normalizeGradeKey(g)));
   saveStringList(CUSTOM_GRADES_KEY, nextCustoms);
   if (densityInput !== undefined && String(densityInput).trim() !== '') {
     saveCustomGradeDensity(trimmed, densityInput);
   }
-  return merged;
+  if (displayName !== undefined) {
+    saveGradeDisplayName(trimmed, displayName);
+  }
+  return loadMaterialGrades();
 }
 
 export function loadMaterialShapes(): string[] {
+  const deleted = new Set(loadDeletedShapeKeys());
   return sortCatalogItems(
-    mergeUniqueCaseInsensitive(DEFAULT_MATERIAL_SHAPES, readStringList(CUSTOM_SHAPES_KEY))
+    mergeUniqueCaseInsensitive(DEFAULT_MATERIAL_SHAPES, readStringList(CUSTOM_SHAPES_KEY)).filter(
+      (s) => !deleted.has(normalizeShapeKey(s))
+    )
   );
 }
 
-export function addCustomMaterialShape(raw: string, customFields?: DimensionField[]): string[] {
-  const trimmed = raw.trim();
-  const currentCustoms = readStringList(CUSTOM_SHAPES_KEY);
-  if (!trimmed) {
-    return sortCatalogItems(
-      mergeUniqueCaseInsensitive(DEFAULT_MATERIAL_SHAPES, currentCustoms)
-    );
+export function loadMaterialShapesByRecent(): string[] {
+  return sortItemsByRecent(loadMaterialShapes(), loadRecentMaterialShapes(), normalizeShapeKey);
+}
+
+export function deleteMaterialShape(shape: string): string[] {
+  const normKey = normalizeShapeKey(shape);
+  if (!normKey) return loadMaterialShapes();
+  const isBuiltIn = DEFAULT_MATERIAL_SHAPES.some((s) => normalizeShapeKey(s) === normKey);
+  if (isBuiltIn) {
+    const deleted = new Set(loadDeletedShapeKeys());
+    deleted.add(normKey);
+    saveStringList(DELETED_SHAPES_KEY, Array.from(deleted));
   }
-  const merged = sortCatalogItems(
+  const nextCustoms = readStringList(CUSTOM_SHAPES_KEY).filter(
+    (s) => normalizeShapeKey(s) !== normKey
+  );
+  saveStringList(CUSTOM_SHAPES_KEY, nextCustoms);
+  if (!isBuiltIn) {
+    saveCustomShapeDims(shape, []);
+  }
+  saveShapeDisplayName(shape, '');
+  saveShapeDefaultUnit(shape, '');
+  deleteShapeDimDisplayNames(shape);
+  removeRecentMaterialShape(shape);
+  return loadMaterialShapes();
+}
+
+export function addCustomMaterialShape(
+  raw: string,
+  customFields?: DimensionField[],
+  displayName?: string,
+  defaultUnit?: string
+): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return loadMaterialShapes();
+  }
+  const normKey = normalizeShapeKey(trimmed);
+  const deleted = loadDeletedShapeKeys().filter((k) => k !== normKey);
+  saveStringList(DELETED_SHAPES_KEY, deleted);
+
+  const currentCustoms = readStringList(CUSTOM_SHAPES_KEY);
+  const mergedAll = sortCatalogItems(
     mergeUniqueCaseInsensitive(DEFAULT_MATERIAL_SHAPES, [...currentCustoms, trimmed])
   );
-  const defaultSet = new Set(DEFAULT_MATERIAL_SHAPES.map((s) => s.toLocaleLowerCase('vi')));
-  const nextCustoms = merged.filter((s) => !defaultSet.has(s.toLocaleLowerCase('vi')));
+  const defaultSet = new Set(DEFAULT_MATERIAL_SHAPES.map((s) => normalizeShapeKey(s)));
+  const nextCustoms = mergedAll.filter((s) => !defaultSet.has(normalizeShapeKey(s)));
   saveStringList(CUSTOM_SHAPES_KEY, nextCustoms);
-  if (customFields !== undefined && !defaultSet.has(trimmed.toLocaleLowerCase('vi'))) {
+  if (customFields !== undefined && !defaultSet.has(normKey)) {
     saveCustomShapeDims(trimmed, customFields);
   }
-  return merged;
+  if (displayName !== undefined) {
+    saveShapeDisplayName(trimmed, displayName);
+  }
+  if (defaultUnit !== undefined) {
+    saveShapeDefaultUnit(trimmed, defaultUnit);
+  }
+  return loadMaterialShapes();
 }
 
 export function loadMaterialUnits(): string[] {
   return sortCatalogItems(
     mergeUniqueCaseInsensitive(DEFAULT_MATERIAL_UNITS, readStringList(CUSTOM_UNITS_KEY))
   );
+}
+
+export function loadMaterialUnitsByRecent(): string[] {
+  const all = loadMaterialUnits();
+  const pinnedKg = all.filter((u) => normalizeUnitKey(u) === 'kg');
+  const others = all.filter((u) => normalizeUnitKey(u) !== 'kg');
+  return [...pinnedKg, ...sortItemsByRecent(others, loadRecentMaterialUnits(), normalizeUnitKey)];
 }
 
 export function addCustomMaterialUnit(raw: string): string[] {
@@ -651,6 +1222,127 @@ export function getDimensionFieldsForShape(shape?: string): DimensionField[] {
   return customMap[key] ?? [];
 }
 
+export interface DimensionCatalogEntry {
+  key: string;
+  normalizedKey: string;
+  label: string;
+  title: string;
+  usedBy: string[];
+}
+
+export function getAllDimensionFieldsCatalog(shapes?: readonly string[]): DimensionCatalogEntry[] {
+  const shapeList = shapes ?? loadMaterialShapes();
+  const map = new Map<string, DimensionCatalogEntry>();
+  for (const shape of shapeList) {
+    const fields = getDimensionFieldsForShape(shape);
+    for (const field of fields) {
+      const normKey = normalizeDimKey(field.key || field.label);
+      if (!normKey) continue;
+      const existing = map.get(normKey);
+      if (existing) {
+        if (!existing.usedBy.includes(shape)) {
+          existing.usedBy.push(shape);
+        }
+        if (!existing.title && field.title) {
+          existing.title = field.title;
+        }
+      } else {
+        map.set(normKey, {
+          key: field.key,
+          normalizedKey: normKey,
+          label: field.label,
+          title: field.title,
+          usedBy: [shape],
+        });
+      }
+    }
+  }
+  return Array.from(map.values());
+}
+
+export function buildAutoProductNameParts(params: {
+  shape?: string | undefined;
+  grade?: string | undefined;
+  dims?: Record<string, string> | undefined;
+  gradeDisplayNames?: Record<string, string> | undefined;
+  shapeDisplayNames?: Record<string, string> | undefined;
+  dimDisplayNames?: Record<string, string> | undefined;
+}): { headerText: string; sizeText: string } {
+  const { shape, grade, dims } = params;
+  const gradeMap = params.gradeDisplayNames ?? loadGradeDisplayNamesMap();
+  const shapeMap = params.shapeDisplayNames ?? loadShapeDisplayNamesMap();
+  const dimMap = params.dimDisplayNames ?? loadDimDisplayNamesMap();
+
+  const headerParts: string[] = [];
+
+  const cleanShape = (shape ?? '').trim();
+  const normShape = normalizeShapeKey(cleanShape);
+  if (cleanShape) {
+    const shapeLabel = (shapeMap[normShape] ?? '').trim();
+    if (shapeLabel) {
+      headerParts.push(shapeLabel);
+    }
+  }
+
+  const cleanGrade = (grade ?? '').trim();
+  if (cleanGrade) {
+    const gradeLabel = (gradeMap[normalizeGradeKey(cleanGrade)] ?? '').trim();
+    if (gradeLabel) {
+      headerParts.push(gradeLabel);
+    }
+  }
+
+  const headerText = headerParts.join(' ').replace(/\s+/g, ' ').trim();
+  let sizeText = '';
+
+  if (cleanShape && dims) {
+    const fields = getDimensionFieldsForShape(cleanShape);
+    const isUChannel = normShape === 'u';
+    const twRaw = isUChannel ? (dims['Tw'] ?? '').trim() : '';
+    const tfRaw = isUChannel ? (dims['Tf'] ?? '').trim() : '';
+    const skipTfBecauseEqual =
+      isUChannel &&
+      Boolean(twRaw) &&
+      Boolean(tfRaw) &&
+      normalizeDimValue(twRaw) === normalizeDimValue(tfRaw);
+
+    const sizeSegments: string[] = [];
+    for (const field of fields) {
+      if (skipTfBecauseEqual && field.key === 'Tf') {
+        continue;
+      }
+      const val = (dims[field.key] ?? '').trim();
+      if (!val) continue;
+      const dimLabel = getDimDisplayName(cleanShape, field.key, field.label, dimMap);
+      sizeSegments.push(`${dimLabel}${val}`);
+    }
+
+    if (sizeSegments.length > 0) {
+      const joinedSize = sizeSegments.join('');
+      sizeText = /mm$/i.test(joinedSize) ? joinedSize : `${joinedSize}mm`;
+    }
+  }
+
+  return { headerText, sizeText };
+}
+
+export function buildAutoProductName(params: {
+  shape?: string | undefined;
+  grade?: string | undefined;
+  dims?: Record<string, string> | undefined;
+  gradeDisplayNames?: Record<string, string> | undefined;
+  shapeDisplayNames?: Record<string, string> | undefined;
+  dimDisplayNames?: Record<string, string> | undefined;
+}): string {
+  const { headerText, sizeText } = buildAutoProductNameParts(params);
+  if (headerText && sizeText) {
+    const normShape = normalizeShapeKey((params.shape ?? '').trim());
+    const isWeldingRod = normShape === 'que han' || normShape.includes('que han');
+    return isWeldingRod ? `${headerText} - ${sizeText}` : `${headerText}: ${sizeText}`;
+  }
+  return headerText || sizeText;
+}
+
 export function formatDimensionsSummary(
   shape?: string,
   dims?: Record<string, string>
@@ -685,37 +1377,7 @@ export function parseDigitsToNumber(raw: string): number {
 
 /** Parse a user-entered numeric string supporting '.' or ',' decimal separator (rounded to 2 decimals) and Vietnamese thousands dots. */
 export function parseDecimalInput(raw: string): number {
-  const cleaned = raw.trim().replace(/\s+/g, '');
-  if (!cleaned) return 0;
-  const dotCount = (cleaned.match(/\./g) || []).length;
-  const commaCount = (cleaned.match(/,/g) || []).length;
-
-  let normalized = cleaned;
-  if (dotCount > 0 && commaCount > 0) {
-    if (cleaned.lastIndexOf(',') > cleaned.lastIndexOf('.')) {
-      normalized = cleaned.replace(/\./g, '').replace(',', '.');
-    } else {
-      normalized = cleaned.replace(/,/g, '');
-    }
-  } else if (dotCount > 1) {
-    normalized = cleaned.replace(/\./g, '');
-  } else if (dotCount === 1) {
-    const parts = cleaned.split('.');
-    if (parts[1] && parts[1].length === 3 && (parts[0]?.length ?? 0) >= 1) {
-      normalized = cleaned.replace('.', '');
-    }
-  } else if (commaCount > 1) {
-    normalized = cleaned.replace(/,/g, '');
-  } else if (commaCount === 1) {
-    const parts = cleaned.split(',');
-    if (parts[1] && parts[1].length === 3 && (parts[0]?.length ?? 0) >= 1) {
-      normalized = cleaned.replace(',', '');
-    } else {
-      normalized = cleaned.replace(',', '.');
-    }
-  }
-
-  const parsed = Number.parseFloat(normalized);
+  const parsed = parseVietnameseNumberLiteral(raw);
   if (!Number.isFinite(parsed)) return 0;
   return Math.round(parsed * 100) / 100;
 }
@@ -765,9 +1427,7 @@ export function getDefaultDensityForGrade(grade?: string): number | null {
 
 function parseDimNumber(raw?: string | number): number | null {
   if (typeof raw === 'number') return Number.isFinite(raw) && raw > 0 ? raw : null;
-  const cleaned = (raw ?? '').trim().replace(/\s+/g, '').replace(',', '.');
-  if (!cleaned) return null;
-  const num = Number.parseFloat(cleaned);
+  const num = parseVietnameseNumberLiteral(raw ?? '');
   return Number.isFinite(num) && num > 0 ? num : null;
 }
 

@@ -1,9 +1,9 @@
-import { Copy, FileDown, FolderOpen, Loader2, X } from 'lucide-react';
+import { Copy, FileDown, FilePlus2, FolderOpen, Loader2, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { QuotationDraft, SellerProfile } from '../../types/business';
 import { exportElementToA4Pdf } from '../../utils/exportQuotationPdf';
 import { readVietnameseMoney } from '../../utils/vietnameseMoney';
-import { computeLineAmounts } from './quotationHelpers';
+import { computeDocumentTotals } from './quotationHelpers';
 import { QuotationPreview } from './QuotationPreview';
 
 interface HistoryQuotePreviewModalProps {
@@ -15,8 +15,12 @@ interface HistoryQuotePreviewModalProps {
   draft: QuotationDraft;
   seller: SellerProfile;
   onClose: () => void;
-  onReopen: () => void;
-  onDuplicate: () => void;
+  onReopen?: () => void;
+  onDuplicate?: () => void;
+  reopenLabel?: string;
+  duplicateLabel?: string;
+  duplicateIcon?: 'copy' | 'create' | 'reopen';
+  duplicateVariant?: 'primary' | 'white';
 }
 
 export function HistoryQuotePreviewModal({
@@ -30,6 +34,10 @@ export function HistoryQuotePreviewModal({
   onClose,
   onReopen,
   onDuplicate,
+  reopenLabel = 'Mở lại',
+  duplicateLabel = 'Nhân bản',
+  duplicateIcon = 'copy',
+  duplicateVariant = 'primary',
 }: HistoryQuotePreviewModalProps) {
   const previewSheetRef = useRef<HTMLElement | null>(null);
   const headerRowRef = useRef<HTMLTableRowElement | null>(null);
@@ -53,13 +61,10 @@ export function HistoryQuotePreviewModal({
   }, [open, onClose]);
 
   const totals = useMemo(() => {
-    let grandTotal = 0;
-    for (const item of draft.items) {
-      grandTotal += computeLineAmounts(item, draft.vatRate).lineTotal;
-    }
+    const computed = computeDocumentTotals(draft.items, draft.vatRate);
     return {
-      grandTotal,
-      amountInWords: readVietnameseMoney(grandTotal),
+      ...computed,
+      amountInWords: readVietnameseMoney(computed.grandTotal),
     };
   }, [draft.items, draft.vatRate]);
 
@@ -120,7 +125,7 @@ export function HistoryQuotePreviewModal({
             </div>
             <p className="mt-0.5 truncate text-xs text-[#556877]">
               {customerName || 'Chưa rõ tên khách hàng'}
-              {sourceKind === 'sheet' && ' · Các điều khoản chung dùng theo thiết lập hiện tại'}
+              {sourceKind === 'sheet' && ' · Bản lịch sử dòng hàng (không lưu ghi chú/điều khoản/mộc riêng)'}
             </p>
           </div>
 
@@ -138,22 +143,36 @@ export function HistoryQuotePreviewModal({
               )}
               <span>Xuất PDF</span>
             </button>
-            <button
-              type="button"
-              onClick={onReopen}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#DCE6EA] bg-white px-2.5 text-xs font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] whitespace-nowrap"
-            >
-              <FolderOpen className="h-3.5 w-3.5 text-[#556877]" aria-hidden="true" />
-              <span>Mở lại</span>
-            </button>
-            <button
-              type="button"
-              onClick={onDuplicate}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#0F8C7D] px-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#0C7568] whitespace-nowrap"
-            >
-              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Nhân bản</span>
-            </button>
+            {onReopen && (
+              <button
+                type="button"
+                onClick={onReopen}
+                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#DCE6EA] bg-white px-2.5 text-xs font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] whitespace-nowrap"
+              >
+                <FolderOpen className="h-3.5 w-3.5 text-[#556877]" aria-hidden="true" />
+                <span>{reopenLabel}</span>
+              </button>
+            )}
+            {onDuplicate && (
+              <button
+                type="button"
+                onClick={onDuplicate}
+                className={`inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                  duplicateVariant === 'white'
+                    ? 'border border-[#DCE6EA] bg-white text-[#16232E] hover:bg-[#EFF5F7]'
+                    : 'bg-[#0F8C7D] text-white hover:bg-[#0C7568]'
+                }`}
+              >
+                {duplicateIcon === 'create' ? (
+                  <FilePlus2 className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : duplicateIcon === 'reopen' ? (
+                  <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>{duplicateLabel}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}

@@ -3,18 +3,23 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
-  FileDown,
+  Eye,
+  EyeOff,
   Info,
   Loader2,
   Plus,
-  Printer,
   RotateCcw,
   Save,
+  Stamp,
+  X,
 } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { SheetMetadata } from '../services/googleSheets';
 import type {
+  ArchivedBbgn,
+  ArchivedHdn,
   ArchivedQuotation,
+  BbgnDraft,
   QueuedQuotation,
   QuotationDefaults,
   QuotationDraft,
@@ -28,11 +33,19 @@ import {
   addCustomMaterialGrade,
   addCustomMaterialShape,
   addCustomMaterialUnit,
+  buildAutoProductName,
+  deleteMaterialGrade,
+  deleteMaterialShape,
   getDefaultDensityForGrade,
-  loadMaterialGrades,
-  loadMaterialShapes,
-  loadMaterialUnits,
+  getDefaultUnitForShape,
+  loadMaterialGradesByRecent,
+  loadMaterialShapesByRecent,
+  loadMaterialUnitsByRecent,
   normalizeShapeKey,
+  overrideGradeDensity,
+  recordRecentMaterialGrade,
+  recordRecentMaterialShape,
+  recordRecentMaterialUnit,
 } from '../utils/materialCatalog';
 import { formatVnd, readVietnameseMoney } from '../utils/vietnameseMoney';
 import type { SaveCustomerResult } from './TaxLookupTab';
@@ -43,13 +56,18 @@ import {
   type CustomUnitModalState,
 } from './quotation/CustomCatalogModals';
 import { NccReferencePanel, type NccTableMetrics } from './quotation/NccReferencePanel';
+import { ProductNameConfigModal } from './quotation/ProductNameConfigModal';
 import { QuotationCustomerSection } from './quotation/QuotationCustomerSection';
 import { QuotationHistoryModal } from './quotation/QuotationHistoryModal';
 import { QuotationItemsSection } from './quotation/QuotationItemsSection';
 import { QuotationPreview } from './quotation/QuotationPreview';
-import { QuotationQueueBar } from './quotation/QuotationQueueBar';
+import {
+  QuotationQueueBar,
+  type QueuedQuoteSaveStatus,
+  type SaveQueuedQuoteResult,
+} from './quotation/QuotationQueueBar';
 import { SellerSettingsSection } from './quotation/SellerSettingsSection';
-import { computeLineAmounts, type GroupedQuotationHistory } from './quotation/quotationHelpers';
+import { computeDocumentTotals, type GroupedQuotationHistory } from './quotation/quotationHelpers';
 
 interface QuotationTabProps {
   customers: SavedCustomer[];
@@ -61,19 +79,26 @@ interface QuotationTabProps {
   catalogVersion: number;
   onCatalogUpdated: () => void;
   onSaveCustomer: (
-    customer: Omit<SavedCustomer, 'id' | 'rowNumber'>
+    customer: Omit<SavedCustomer, 'id' | 'rowNumber'>,
+    options?: { overwriteRowNumber?: number }
   ) => Promise<SaveCustomerResult>;
   onUpdateSeller: (next: SellerProfile) => void;
   quotationDefaults: QuotationDefaults;
   onSaveQuotationDefaults: (next: QuotationDefaults, applyToCurrent: boolean) => void;
   draft: QuotationDraft;
   onUpdateDraft: (updater: (prev: QuotationDraft) => QuotationDraft) => void;
+  onSelectCustomerForQuote: (customer: {
+    id?: string;
+    taxCode: string;
+    companyName: string;
+    address: string;
+    phone: string;
+    email: string;
+    companyCode?: string;
+  }) => void;
   printSheetRef: React.RefObject<HTMLElement | null>;
-  isExportingPdf: boolean;
   pdfStatus: { kind: 'success' | 'error' | 'info'; text: string } | null;
-  onExportPdf: () => void;
   onPageBreaksChange?: (breaksPx: number[], sheetHeightPx: number) => void;
-  onPrintPage: () => void;
   onNewQuoteNumber: () => void;
   getNextQuoteSeq: (isoDate: string, customerName: string, customerTaxCode?: string) => number;
   quotationSheetUrl: string;
@@ -98,6 +123,11 @@ interface QuotationTabProps {
   historyLookupError: string | null;
   onSaveHistoryLookupSheetUrl: (url: string) => void;
   onRefreshHistoryStore: () => void;
+  quotationMainTab?: string;
+  quotationSecondaryTab?: string;
+  historyMainTab?: string;
+  historySecondaryTab?: string;
+  onOpenSyncSettings?: () => void;
   onEnsureHistoryLookupSynced?: () => void;
   archivedQuotes: ArchivedQuotation[];
   quotationHistory: QuotationHistoryRecord[];
@@ -109,10 +139,40 @@ interface QuotationTabProps {
   onEnsureArchivedLoaded: (archived: ArchivedQuotation) => Promise<ArchivedQuotation | null>;
   quotationQueue: QueuedQuotation[];
   onQueueCurrentQuote: () => void;
+  onCloseCurrentQuote?: () => void;
   onResumeQueuedQuote: (queueId: string) => void;
   onDeleteQueuedQuote: (queueId: string) => void;
+  onCheckQueuedQuoteSaveStatus: (entry: QueuedQuotation) => Promise<QueuedQuoteSaveStatus>;
+  onSaveQueuedQuote: (entry: QueuedQuotation) => Promise<SaveQueuedQuoteResult>;
+  savedBbgns?: ArchivedBbgn[];
+  onCreateBbgnFromArchived?: (
+    archived: ArchivedQuotation,
+    sourceQuoteKey: string,
+    existingBatches?: BbgnDraft[]
+  ) => void;
+  onCreateBbgnFromHistoryGroup?: (
+    group: GroupedQuotationHistory,
+    sourceQuoteKey: string,
+    existingBatches?: BbgnDraft[]
+  ) => void;
+  onOpenSavedBbgn?: (record: ArchivedBbgn, mode: 'reopen' | 'duplicate') => Promise<void> | void;
+  onDeleteBbgnBatch?: (record: ArchivedBbgn) => Promise<void> | void;
+  onToggleQuoteBbgnCompleted?: (
+    archived: ArchivedQuotation,
+    completed: boolean
+  ) => Promise<void> | void;
+  onCreateHdnFromArchived?: (archived: ArchivedQuotation, sourceQuoteKey: string) => void;
+  onCreateHdnFromHistoryGroup?: (group: GroupedQuotationHistory, sourceQuoteKey: string) => void;
+  savedHdns?: ArchivedHdn[];
+  onOpenLinkedHdn?: (
+    archived: ArchivedQuotation | null,
+    linkedHdn: ArchivedHdn | null,
+    sourceQuoteKey: string
+  ) => Promise<void> | void;
+  onDeleteSavedHdn?: (id: string) => Promise<void> | void;
 }
 
+const A4_PREVIEW_WIDTH_PX = 794;
 const A4_PRINTABLE_HEIGHT_RATIO = 277 / 190; // 210x297mm minus 10mm margins
 
 export function QuotationTab({
@@ -130,12 +190,10 @@ export function QuotationTab({
   onSaveQuotationDefaults,
   draft,
   onUpdateDraft,
+  onSelectCustomerForQuote,
   printSheetRef,
-  isExportingPdf,
   pdfStatus,
-  onExportPdf,
   onPageBreaksChange,
-  onPrintPage,
   onNewQuoteNumber,
   getNextQuoteSeq,
   quotationSheetUrl,
@@ -160,6 +218,11 @@ export function QuotationTab({
   historyLookupError,
   onSaveHistoryLookupSheetUrl,
   onRefreshHistoryStore,
+  quotationMainTab,
+  quotationSecondaryTab,
+  historyMainTab,
+  historySecondaryTab,
+  onOpenSyncSettings,
   onEnsureHistoryLookupSynced,
   archivedQuotes,
   quotationHistory,
@@ -171,9 +234,24 @@ export function QuotationTab({
   onEnsureArchivedLoaded,
   quotationQueue,
   onQueueCurrentQuote,
+  onCloseCurrentQuote,
   onResumeQueuedQuote,
   onDeleteQueuedQuote,
+  onCheckQueuedQuoteSaveStatus,
+  onSaveQueuedQuote,
+  savedBbgns,
+  onCreateBbgnFromArchived,
+  onCreateBbgnFromHistoryGroup,
+  onOpenSavedBbgn,
+  onDeleteBbgnBatch,
+  onToggleQuoteBbgnCompleted,
+  onCreateHdnFromArchived,
+  onCreateHdnFromHistoryGroup,
+  savedHdns,
+  onOpenLinkedHdn,
+  onDeleteSavedHdn,
 }: QuotationTabProps) {
+  const previewViewportRef = useRef<HTMLDivElement>(null);
   const previewRowWrapRef = useRef<HTMLDivElement>(null);
   const quoteHeaderRowRef = useRef<HTMLTableRowElement>(null);
   const quoteItemRowRefs = useRef<Record<string, HTMLTableRowElement | null>>({});
@@ -184,12 +262,23 @@ export function QuotationTab({
     tableBottom: 0,
   });
   const [sheetMetrics, setSheetMetrics] = useState<{ width: number; height: number }>({
-    width: 794,
+    width: A4_PREVIEW_WIDTH_PX,
     height: 0,
   });
+  const [viewportWidth, setViewportWidth] = useState<number>(0);
   const [customBreakRatios, setCustomBreakRatios] = useState<number[] | null>(null);
   const [isManualQuoteCode, setIsManualQuoteCode] = useState(false);
   const [isHistoryModalOpen, setIsHistoryModalOpen] = useState(false);
+  const [showNccPanel, setShowNccPanel] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1200 : true
+  );
+  const hasNccSheet = Boolean(quotationSheetUrl.trim());
+  const isNccVisible = hasNccSheet && showNccPanel;
+  const fitScale =
+    !isNccVisible && viewportWidth > 0 && viewportWidth < A4_PREVIEW_WIDTH_PX
+      ? Math.max(0.25, viewportWidth / A4_PREVIEW_WIDTH_PX)
+      : 1;
+  const isScaledDown = fitScale < 0.999;
 
   useEffect(() => {
     if (isHistoryModalOpen) {
@@ -197,18 +286,25 @@ export function QuotationTab({
     }
   }, [isHistoryModalOpen, onEnsureHistoryLookupSynced]);
 
-  const [materialGrades, setMaterialGrades] = useState<string[]>(() => loadMaterialGrades());
-  const [materialShapes, setMaterialShapes] = useState<string[]>(() => loadMaterialShapes());
-  const [materialUnits, setMaterialUnits] = useState<string[]>(() => loadMaterialUnits());
+  const [materialGrades, setMaterialGrades] = useState<string[]>(() =>
+    loadMaterialGradesByRecent()
+  );
+  const [materialShapes, setMaterialShapes] = useState<string[]>(() =>
+    loadMaterialShapesByRecent()
+  );
+  const [materialUnits, setMaterialUnits] = useState<string[]>(() =>
+    loadMaterialUnitsByRecent()
+  );
   const [customGradeModal, setCustomGradeModal] = useState<CustomGradeModalState | null>(null);
   const [customShapeModal, setCustomShapeModal] = useState<CustomShapeModalState | null>(null);
   const [customUnitModal, setCustomUnitModal] = useState<CustomUnitModalState | null>(null);
+  const [isProductNameConfigOpen, setIsProductNameConfigOpen] = useState(false);
 
   // Refresh grade/shape/unit dropdowns when Google Sheet config syncs in the background
   useEffect(() => {
-    setMaterialGrades(loadMaterialGrades());
-    setMaterialShapes(loadMaterialShapes());
-    setMaterialUnits(loadMaterialUnits());
+    setMaterialGrades(loadMaterialGradesByRecent());
+    setMaterialShapes(loadMaterialShapesByRecent());
+    setMaterialUnits(loadMaterialUnitsByRecent());
   }, [catalogVersion]);
 
   useEffect(() => {
@@ -225,13 +321,10 @@ export function QuotationTab({
   }, [customGradeModal, customShapeModal, customUnitModal]);
 
   const totals = useMemo(() => {
-    const grandTotal = draft.items.reduce(
-      (sum, item) => sum + computeLineAmounts(item, draft.vatRate).lineTotal,
-      0
-    );
+    const computed = computeDocumentTotals(draft.items, draft.vatRate);
     return {
-      grandTotal,
-      amountInWords: readVietnameseMoney(grandTotal),
+      ...computed,
+      amountInWords: readVietnameseMoney(computed.grandTotal),
     };
   }, [draft.items, draft.vatRate]);
 
@@ -261,6 +354,14 @@ export function QuotationTab({
         setNccTableMetrics({ header, rows, tableBottom: bottom });
       }
 
+      const viewportEl = previewViewportRef.current;
+      if (viewportEl) {
+        const nextViewportW = Math.floor(viewportEl.clientWidth);
+        if (nextViewportW > 0) {
+          setViewportWidth((prev) => (prev === nextViewportW ? prev : nextViewportW));
+        }
+      }
+
       const sheetEl = printSheetRef.current;
       if (sheetEl) {
         const width = sheetEl.clientWidth;
@@ -276,6 +377,7 @@ export function QuotationTab({
     measure();
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => measure()) : null;
     if (ro) {
+      if (previewViewportRef.current) ro.observe(previewViewportRef.current);
       if (previewRowWrapRef.current) ro.observe(previewRowWrapRef.current);
       if (printSheetRef.current) ro.observe(printSheetRef.current);
       if (quoteHeaderRowRef.current) ro.observe(quoteHeaderRowRef.current);
@@ -298,7 +400,13 @@ export function QuotationTab({
     seller.logoOffsetY,
     seller.companyName,
     seller.address,
+    seller.warehouseAddress,
+    seller.warehouseAddressColor,
+    seller.salespersonName,
     seller.phone,
+    seller.phoneColor,
+    seller.bankNameColor,
+    seller.bankAccountColor,
     seller.email,
     seller.taxCode,
     seller.showStamp,
@@ -307,9 +415,22 @@ export function QuotationTab({
     seller.stampOffsetY,
     seller.stampDataUrl,
     seller.signerTopGap,
+    isNccVisible,
   ]);
 
   function updateItem(id: string, patch: Partial<QuotationItem>) {
+    if (typeof patch.materialGrade === 'string' && patch.materialGrade.trim()) {
+      recordRecentMaterialGrade(patch.materialGrade);
+      setMaterialGrades(loadMaterialGradesByRecent());
+    }
+    if (typeof patch.materialShape === 'string' && patch.materialShape.trim()) {
+      recordRecentMaterialShape(patch.materialShape);
+      setMaterialShapes(loadMaterialShapesByRecent());
+    }
+    if (typeof patch.unit === 'string' && patch.unit.trim()) {
+      recordRecentMaterialUnit(patch.unit);
+      setMaterialUnits(loadMaterialUnitsByRecent());
+    }
     onUpdateDraft((prev) => ({
       ...prev,
       items: prev.items.map((item) => (item.id === id ? { ...item, ...patch } : item)),
@@ -342,8 +463,8 @@ export function QuotationTab({
           supplierWeightManual: false,
           supplierVatRate: 10,
           supplierVatIncluded: false,
-          supplierCollapsed: false,
-          supplierPriceMode: 'pcs',
+          supplierCollapsed: true,
+          supplierPriceMode: 'kg',
           itemNote: '',
         },
       ],
@@ -360,17 +481,109 @@ export function QuotationTab({
   function updateItemDimension(itemId: string, dimKey: string, value: string) {
     onUpdateDraft((prev) => ({
       ...prev,
-      items: prev.items.map((it) =>
-        it.id === itemId
-          ? {
-              ...it,
-              materialDims: {
-                ...(it.materialDims ?? {}),
-                [dimKey]: value,
-              },
-            }
-          : it
-      ),
+      items: prev.items.map((it) => {
+        if (it.id !== itemId) return it;
+        const nextDims = {
+          ...(it.materialDims ?? {}),
+          [dimKey]: value,
+        };
+        const nextName = !it.nameManual
+          ? buildAutoProductName({
+              shape: it.materialShape,
+              grade: it.materialGrade,
+              dims: nextDims,
+            })
+          : it.name;
+        return {
+          ...it,
+          materialDims: nextDims,
+          ...(!it.nameManual ? { name: nextName } : {}),
+        };
+      }),
+    }));
+  }
+
+  function handleUpdateGradeDensity(grade: string, densityValue: string) {
+    if (!grade.trim() || !densityValue.trim()) return;
+    const changed = overrideGradeDensity(grade, densityValue);
+    if (changed) {
+      onCatalogUpdated();
+    }
+  }
+
+  function handleProductNameConfigSaved() {
+    setMaterialGrades(loadMaterialGradesByRecent());
+    setMaterialShapes(loadMaterialShapesByRecent());
+    setMaterialUnits(loadMaterialUnitsByRecent());
+    onCatalogUpdated();
+    onUpdateDraft((prev) => ({
+      ...prev,
+      items: prev.items.map((it) => {
+        if (it.nameManual || (!it.materialShape && !it.materialGrade)) return it;
+        const autoName = buildAutoProductName({
+          shape: it.materialShape,
+          grade: it.materialGrade,
+          dims: it.materialDims,
+        });
+        const defaultUnit = getDefaultUnitForShape(it.materialShape);
+        return {
+          ...it,
+          name: autoName,
+          ...(defaultUnit && !it.unit ? { unit: defaultUnit } : {}),
+        };
+      }),
+    }));
+  }
+
+  function handleDeleteMaterialGrade(grade: string) {
+    deleteMaterialGrade(grade);
+    setMaterialGrades(loadMaterialGradesByRecent());
+    onCatalogUpdated();
+    const targetLower = grade.trim().toLocaleLowerCase('vi');
+    onUpdateDraft((prev) => ({
+      ...prev,
+      items: prev.items.map((it) => {
+        if ((it.materialGrade ?? '').trim().toLocaleLowerCase('vi') !== targetLower) return it;
+        const nextAutoName = !it.nameManual
+          ? buildAutoProductName({
+              shape: it.materialShape,
+              grade: '',
+              dims: it.materialDims,
+            })
+          : it.name;
+        return {
+          ...it,
+          materialGrade: '',
+          materialDensity: '',
+          ...(!it.nameManual ? { name: nextAutoName } : {}),
+        };
+      }),
+    }));
+  }
+
+  function handleDeleteMaterialShape(shape: string) {
+    deleteMaterialShape(shape);
+    setMaterialShapes(loadMaterialShapesByRecent());
+    onCatalogUpdated();
+    const targetKey = normalizeShapeKey(shape);
+    onUpdateDraft((prev) => ({
+      ...prev,
+      items: prev.items.map((it) => {
+        if (normalizeShapeKey(it.materialShape) !== targetKey) return it;
+        const nextAutoName = !it.nameManual
+          ? buildAutoProductName({
+              shape: '',
+              grade: it.materialGrade,
+              dims: {},
+            })
+          : it.name;
+        return {
+          ...it,
+          materialShape: '',
+          materialDims: {},
+          ...(!it.nameManual ? { name: nextAutoName } : {}),
+        };
+      }),
     }));
   }
 
@@ -394,16 +607,36 @@ export function QuotationTab({
         return;
       }
     }
-    const nextList = addCustomMaterialGrade(raw, rawDensity || undefined);
-    setMaterialGrades(nextList);
-    onCatalogUpdated();
+    const nextList = addCustomMaterialGrade(
+      raw,
+      rawDensity || undefined,
+      customGradeModal.displayName
+    );
     const savedValue =
       nextList.find((g) => g.toLocaleLowerCase('vi') === raw.toLocaleLowerCase('vi')) ?? raw;
+    recordRecentMaterialGrade(savedValue);
+    setMaterialGrades(loadMaterialGradesByRecent());
+    onCatalogUpdated();
     const resolvedDensity = getDefaultDensityForGrade(savedValue);
-    updateItem(customGradeModal.itemId, {
-      materialGrade: savedValue,
-      ...(resolvedDensity !== null ? { materialDensity: String(resolvedDensity) } : {}),
-    });
+    onUpdateDraft((prev) => ({
+      ...prev,
+      items: prev.items.map((it) => {
+        if (it.id !== customGradeModal.itemId) return it;
+        const autoName = !it.nameManual
+          ? buildAutoProductName({
+              shape: it.materialShape,
+              grade: savedValue,
+              dims: it.materialDims,
+            })
+          : it.name;
+        return {
+          ...it,
+          materialGrade: savedValue,
+          ...(resolvedDensity !== null ? { materialDensity: String(resolvedDensity) } : {}),
+          ...(!it.nameManual ? { name: autoName } : {}),
+        };
+      }),
+    }));
     setCustomGradeModal(null);
   }
 
@@ -450,12 +683,39 @@ export function QuotationTab({
       );
       return;
     }
-    const nextList = addCustomMaterialShape(raw, isBuiltIn ? undefined : cleanedFields);
-    setMaterialShapes(nextList);
-    onCatalogUpdated();
+    const nextList = addCustomMaterialShape(
+      raw,
+      isBuiltIn ? undefined : cleanedFields,
+      customShapeModal.displayName,
+      customShapeModal.defaultUnit
+    );
     const savedValue =
       nextList.find((s) => s.toLocaleLowerCase('vi') === raw.toLocaleLowerCase('vi')) ?? raw;
-    updateItem(customShapeModal.itemId, { materialShape: savedValue, materialDims: {} });
+    recordRecentMaterialShape(savedValue);
+    setMaterialShapes(loadMaterialShapesByRecent());
+    onCatalogUpdated();
+    const defaultUnit = getDefaultUnitForShape(savedValue);
+    onUpdateDraft((prev) => ({
+      ...prev,
+      items: prev.items.map((it) => {
+        if (it.id !== customShapeModal.itemId) return it;
+        const nextDims = {};
+        const autoName = !it.nameManual
+          ? buildAutoProductName({
+              shape: savedValue,
+              grade: it.materialGrade,
+              dims: nextDims,
+            })
+          : it.name;
+        return {
+          ...it,
+          materialShape: savedValue,
+          materialDims: nextDims,
+          ...(defaultUnit ? { unit: defaultUnit } : {}),
+          ...(!it.nameManual ? { name: autoName } : {}),
+        };
+      }),
+    }));
     setCustomShapeModal(null);
   }
 
@@ -469,7 +729,6 @@ export function QuotationTab({
       return;
     }
     const nextList = addCustomMaterialUnit(raw);
-    setMaterialUnits(nextList);
     onCatalogUpdated();
     const savedValue =
       nextList.find((u) => u.toLocaleLowerCase('vi') === raw.toLocaleLowerCase('vi')) ?? raw;
@@ -571,15 +830,11 @@ export function QuotationTab({
   return (
     <div className="mx-auto max-w-screen-2xl px-4 pb-16 sm:px-7">
       <div className="no-print border-b border-[#DCE6EA] py-6">
-        <div className="flex flex-wrap items-end justify-between gap-4">
+        <div className="flex flex-col gap-3.5">
           <div>
-            <p className="text-xs font-semibold tracking-wide text-[#0F8C7D]">Lập báo giá nhanh</p>
-            <h1 className="mt-1 text-2xl font-bold tracking-tight text-[#16232E] sm:text-3xl">
-              Báo giá doanh nghiệp
+            <h1 className="text-2xl font-bold tracking-tight text-[#16232E] sm:text-3xl">
+              BG — Báo giá
             </h1>
-            <p className="mt-1.5 text-sm text-[#556877]">
-              Chọn khách hàng từ danh sách hoặc tra cứu trực tuyến, nhập hạng mục và xuất PDF A4 dọc. Bản nháp tự lưu khi tải lại trang.
-            </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5">
             <button
@@ -612,38 +867,19 @@ export function QuotationTab({
                 {quotationQueue.length > 0 ? ` (${quotationQueue.length})` : ''}
               </span>
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setIsManualQuoteCode(false);
-                onNewQuoteNumber();
-              }}
-              className="inline-flex h-10 items-center gap-2 rounded-lg border border-[#DCE6EA] bg-white px-3.5 text-sm font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] whitespace-nowrap shrink-0"
-            >
-              <RotateCcw className="h-4 w-4 text-[#556877]" aria-hidden="true" />
-              <span>Số báo giá mới</span>
-            </button>
-            <button
-              type="button"
-              onClick={onPrintPage}
-              className="inline-flex h-10 items-center gap-2 rounded-lg border border-[#DCE6EA] bg-white px-3.5 text-sm font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] whitespace-nowrap shrink-0"
-            >
-              <Printer className="h-4 w-4 text-[#556877]" aria-hidden="true" />
-              <span>In trang</span>
-            </button>
-            <button
-              type="button"
-              disabled={isExportingPdf}
-              onClick={onExportPdf}
-              className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0F8C7D] px-4 text-sm font-semibold text-white transition-colors hover:bg-[#0C7568] disabled:opacity-65 whitespace-nowrap shrink-0"
-            >
-              {isExportingPdf ? (
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-              ) : (
-                <FileDown className="h-4 w-4" aria-hidden="true" />
-              )}
-              <span>{isExportingPdf ? 'Đang xuất PDF…' : 'Xuất PDF'}</span>
-            </button>
+            {onCloseCurrentQuote && (
+              <button
+                type="button"
+                onClick={() => {
+                  setIsManualQuoteCode(false);
+                  onCloseCurrentQuote();
+                }}
+                className="inline-flex h-10 items-center gap-2 rounded-lg border border-[#E8B4AE] bg-[#FDF2F0] px-3.5 text-sm font-medium text-[#C93B2B] transition-colors hover:bg-[#F9E3DF] whitespace-nowrap shrink-0"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+                <span>Đóng BG</span>
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -655,6 +891,8 @@ export function QuotationTab({
           onResumeQueuedQuote(id);
         }}
         onDelete={onDeleteQueuedQuote}
+        onCheckSaveStatus={onCheckQueuedQuoteSaveStatus}
+        onSaveQueuedQuote={onSaveQueuedQuote}
       />
 
       {quotationHistoryStatus && (
@@ -721,6 +959,7 @@ export function QuotationTab({
             googleUserEmail={googleUserEmail}
             getNextQuoteSeq={getNextQuoteSeq}
             onUpdateDraft={onUpdateDraft}
+            onSelectCustomerForQuote={onSelectCustomerForQuote}
             onResetManualQuoteCode={() => setIsManualQuoteCode(false)}
             onSaveQuotationDefaults={onSaveQuotationDefaults}
             onSaveCustomer={onSaveCustomer}
@@ -739,13 +978,23 @@ export function QuotationTab({
             onUpdateDraft={onUpdateDraft}
             onUpdateItem={updateItem}
             onUpdateItemDimension={updateItemDimension}
+            onUpdateGradeDensity={handleUpdateGradeDensity}
+            onOpenProductNameConfig={() => setIsProductNameConfigOpen(true)}
+            onNewQuoteNumber={onNewQuoteNumber}
             onAddItem={addItem}
             onRemoveItem={removeItem}
             onOpenCustomGradeModal={(itemId) =>
-              setCustomGradeModal({ itemId, name: '', density: '', error: '' })
+              setCustomGradeModal({ itemId, name: '', displayName: '', density: '', error: '' })
             }
             onOpenCustomShapeModal={(itemId) =>
-              setCustomShapeModal({ itemId, name: '', fields: [], error: '' })
+              setCustomShapeModal({
+                itemId,
+                name: '',
+                displayName: '',
+                defaultUnit: '',
+                fields: [],
+                error: '',
+              })
             }
             onOpenCustomUnitModal={(itemId) =>
               setCustomUnitModal({ itemId, name: '', error: '' })
@@ -789,35 +1038,101 @@ export function QuotationTab({
                   <span>Đặt lại ngắt trang</span>
                 </button>
               )}
+              <button
+                type="button"
+                onClick={() => onUpdateSeller({ ...seller, showStamp: !seller.showStamp })}
+                className={`inline-flex h-6 items-center gap-1 rounded border px-2 text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  seller.showStamp
+                    ? 'border-[#CC0000] bg-[#FDF2F0] text-[#CC0000]'
+                    : 'border-[#DCE6EA] bg-white text-[#334857] hover:bg-[#EFF5F7]'
+                }`}
+              >
+                <Stamp className="h-3 w-3" aria-hidden="true" />
+                <span>{seller.showStamp ? 'Đang đóng mộc công ty' : 'Đóng mộc công ty'}</span>
+              </button>
             </div>
-            <span className="font-mono font-semibold text-[#16232E] tabular-nums">
-              Tổng cộng: {formatVnd(totals.grandTotal)} đ
-            </span>
+            <div className="flex flex-wrap items-center gap-2.5">
+              {hasNccSheet && (
+                <button
+                  type="button"
+                  onClick={() => setShowNccPanel((prev) => !prev)}
+                  className="inline-flex h-7 items-center gap-1.5 rounded border border-[#DCE6EA] bg-white px-2.5 text-[11px] font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7]"
+                >
+                  {showNccPanel ? (
+                    <>
+                      <EyeOff className="h-3.5 w-3.5 text-[#556877]" aria-hidden="true" />
+                      <span>Ẩn Tham khảo NCC</span>
+                    </>
+                  ) : (
+                    <>
+                      <Eye className="h-3.5 w-3.5 text-[#0F8C7D]" aria-hidden="true" />
+                      <span>Hiện Tham khảo NCC</span>
+                    </>
+                  )}
+                </button>
+              )}
+              <span className="font-mono font-semibold text-[#16232E] tabular-nums">
+                Tổng cộng: {formatVnd(totals.grandTotal)} đ
+              </span>
+            </div>
           </div>
 
           <div
-            ref={previewRowWrapRef}
-            className="flex flex-col gap-4 xl:relative xl:flex-row xl:items-stretch"
+            ref={previewViewportRef}
+            className={
+              isNccVisible
+                ? 'overflow-x-auto pb-2'
+                : isScaledDown
+                  ? 'preview-scale-viewport w-full overflow-hidden'
+                  : 'overflow-x-auto pb-2'
+            }
+            style={
+              isScaledDown && sheetMetrics.height > 0
+                ? { height: `${Math.ceil(sheetMetrics.height * fitScale) + 12}px` }
+                : undefined
+            }
           >
-            <QuotationPreview
-              printSheetRef={printSheetRef}
-              quoteHeaderRowRef={quoteHeaderRowRef}
-              quoteItemRowRefs={quoteItemRowRefs}
-              draft={draft}
-              seller={seller}
-              totals={totals}
-              pageBreakPositions={pageBreakPositions}
-              defaultPageHeightPx={defaultPageHeightPx}
-              sheetHeightPx={sheetMetrics.height}
-              onDragPageBreak={handleDragPageBreak}
-            />
-            {Boolean(quotationSheetUrl.trim()) && (
-              <NccReferencePanel
+            <div
+              ref={previewRowWrapRef}
+              style={
+                isScaledDown
+                  ? {
+                      width: `${A4_PREVIEW_WIDTH_PX}px`,
+                      transform: `scale(${fitScale})`,
+                      transformOrigin: 'top left',
+                    }
+                  : undefined
+              }
+              className={
+                isNccVisible
+                  ? 'relative mx-auto flex w-fit min-w-full flex-row items-stretch justify-center gap-3'
+                  : isScaledDown
+                    ? 'preview-scale-canvas relative'
+                    : 'relative mx-auto flex w-full flex-row items-stretch justify-center'
+              }
+            >
+              <QuotationPreview
+                printSheetRef={printSheetRef}
+                quoteHeaderRowRef={quoteHeaderRowRef}
+                quoteItemRowRefs={quoteItemRowRefs}
                 draft={draft}
-                grandTotal={totals.grandTotal}
-                metrics={nccTableMetrics}
+                seller={seller}
+                totals={totals}
+                pageBreakPositions={pageBreakPositions}
+                defaultPageHeightPx={defaultPageHeightPx}
+                sheetHeightPx={sheetMetrics.height}
+                compactPaired={isNccVisible}
+                previewScale={fitScale}
+                onDragPageBreak={handleDragPageBreak}
               />
-            )}
+              {isNccVisible && (
+                <NccReferencePanel
+                  draft={draft}
+                  grandTotal={totals.grandTotal}
+                  metrics={nccTableMetrics}
+                />
+              )}
+            </div>
           </div>
         </div>
       </div>
@@ -863,6 +1178,11 @@ export function QuotationTab({
         historyLookupError={historyLookupError}
         onSaveHistoryLookupSheetUrl={onSaveHistoryLookupSheetUrl}
         onRefreshHistoryStore={onRefreshHistoryStore}
+        {...(quotationMainTab ? { quotationMainTab } : {})}
+        {...(quotationSecondaryTab ? { quotationSecondaryTab } : {})}
+        {...(historyMainTab ? { historyMainTab } : {})}
+        {...(historySecondaryTab ? { historySecondaryTab } : {})}
+        {...(onOpenSyncSettings ? { onOpenSyncSettings } : {})}
         archivedQuotes={archivedQuotes}
         history={quotationHistory}
         onClose={() => setIsHistoryModalOpen(false)}
@@ -887,14 +1207,29 @@ export function QuotationTab({
           setIsHistoryModalOpen(false);
         }}
         onEnsureArchivedLoaded={onEnsureArchivedLoaded}
+        {...(savedBbgns ? { savedBbgns } : {})}
+        {...(onCreateBbgnFromArchived ? { onCreateBbgnFromArchived } : {})}
+        {...(onCreateBbgnFromHistoryGroup ? { onCreateBbgnFromHistoryGroup } : {})}
+        {...(onOpenSavedBbgn ? { onOpenSavedBbgn } : {})}
+        {...(onDeleteBbgnBatch ? { onDeleteBbgnBatch } : {})}
+        {...(onToggleQuoteBbgnCompleted ? { onToggleQuoteBbgnCompleted } : {})}
+        {...(onCreateHdnFromArchived ? { onCreateHdnFromArchived } : {})}
+        {...(onCreateHdnFromHistoryGroup ? { onCreateHdnFromHistoryGroup } : {})}
+        {...(savedHdns ? { savedHdns } : {})}
+        {...(onOpenLinkedHdn ? { onOpenLinkedHdn } : {})}
+        {...(onDeleteSavedHdn ? { onDeleteSavedHdn } : {})}
       />
 
       <CustomCatalogModals
         customGradeModal={customGradeModal}
         customShapeModal={customShapeModal}
         customUnitModal={customUnitModal}
+        materialGrades={materialGrades}
+        materialShapes={materialShapes}
+        materialUnits={materialUnits}
         onChangeGradeModal={setCustomGradeModal}
         onSaveGradeModal={handleSaveCustomGradeModal}
+        onDeleteGrade={handleDeleteMaterialGrade}
         onCloseGradeModal={() => setCustomGradeModal(null)}
         onChangeShapeModal={setCustomShapeModal}
         onAddShapeFieldRow={() => {
@@ -904,10 +1239,17 @@ export function QuotationTab({
           );
         }}
         onSaveShapeModal={handleSaveCustomShapeModal}
+        onDeleteShape={handleDeleteMaterialShape}
         onCloseShapeModal={() => setCustomShapeModal(null)}
         onChangeUnitModal={setCustomUnitModal}
         onSaveUnitModal={handleSaveCustomUnitModal}
         onCloseUnitModal={() => setCustomUnitModal(null)}
+      />
+
+      <ProductNameConfigModal
+        open={isProductNameConfigOpen}
+        onClose={() => setIsProductNameConfigOpen(false)}
+        onSaved={handleProductNameConfigSaved}
       />
     </div>
   );

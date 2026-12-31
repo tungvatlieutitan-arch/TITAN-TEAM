@@ -1,12 +1,18 @@
 import defaultFirebaseConfig from '../firebase-applet-config.json';
 import type {
+  ArchivedBbgn,
+  ArchivedHdn,
   ArchivedQuotation,
+  BbgnDraft,
+  HdnDraft,
+  HdnPointerMeta,
   QuotationDefaults,
   QuotationDraft,
   QuotationHistoryRecord,
   SavedCustomer,
   SellerProfile,
 } from '../types/business';
+import { computeLineAmounts } from '../components/quotation/quotationHelpers';
 import {
   buildShapeSheetHeaders,
   formatDimensionsSummary,
@@ -16,6 +22,7 @@ import {
   parseDimensionsSummary,
   type CustomCatalogSnapshot,
 } from '../utils/materialCatalog';
+import { dedupeHdnDraftForStorage, hydrateHdnDraftFromStorage } from '../utils/hdnGrouping';
 
 export const APP_CONFIG_SHEET_TITLE = '_CauHinhTitan';
 
@@ -34,6 +41,10 @@ export const SHEET_HEADERS = [
   'Địa chỉ công ty',
   'Số điện thoại công ty',
   'Email công ty',
+  'Mã số Doanh nghiệp',
+  'Địa điểm & LH BBGN',
+  'Ngày lập BBGN-HĐ',
+  'Thư mục Khách hàng',
 ];
 
 export const QUOTATION_SHEET_HEADERS = [
@@ -300,7 +311,7 @@ export async function fetchCustomersFromSheet(
     accessToken,
     preferredSheetTitle
   );
-  const range = formatSheetRange(metadata.sheetTitle, 'A1:G1000');
+  const range = formatSheetRange(metadata.sheetTitle, 'A1:J1000');
 
   interface RawValues {
     values?: string[][];
@@ -318,11 +329,16 @@ export async function fetchCustomersFromSheet(
 
   const hasHeader = isHeaderRow(rawRows[0] ?? []);
   const startIdx = hasHeader ? 1 : 0;
+  const colMap = resolveCustomerExtraColumnIndices(hasHeader ? rawRows[0] : undefined);
 
   const customers: SavedCustomer[] = [];
   for (let i = startIdx; i < rawRows.length; i++) {
     const row = rawRows[i];
     if (!row || row.every((cell) => !String(cell || '').trim())) continue;
+    const companyCode = (row[colMap.companyCodeIdx] || '').trim();
+    const bbgnDeliveryInfo = (row[colMap.bbgnDeliveryInfoIdx] || '').trim();
+    const firstBbgnDate = (row[colMap.firstBbgnDateIdx] || '').trim();
+    const customerFolder = (row[colMap.customerFolderIdx] || '').trim();
     customers.push({
       id: `gs-${metadata.sheetId}-${i + 1}`,
       rowNumber: i + 1,
@@ -333,6 +349,10 @@ export async function fetchCustomersFromSheet(
       address: (row[4] || '').trim(),
       phone: (row[5] || '').trim(),
       email: (row[6] || '').trim(),
+      ...(bbgnDeliveryInfo ? { bbgnDeliveryInfo } : {}),
+      ...(firstBbgnDate ? { firstBbgnDate } : {}),
+      ...(companyCode ? { companyCode } : {}),
+      ...(customerFolder ? { customerFolder } : {}),
     });
   }
 
@@ -393,6 +413,141 @@ async function formatTaxAndPhoneColumnsAsText(
   }
 }
 
+const DEFAULT_CUSTOMER_EXTRA_COLS = {
+  companyCodeIdx: 7, // Col H
+  bbgnDeliveryInfoIdx: 8, // Col I
+  firstBbgnDateIdx: 9, // Col J
+  customerFolderIdx: 10, // Col K
+};
+
+function resolveCustomerExtraColumnIndices(headerRow: string[] | undefined): {
+  companyCodeIdx: number;
+  bbgnDeliveryInfoIdx: number;
+  firstBbgnDateIdx: number;
+  customerFolderIdx: number;
+} {
+  if (!headerRow || headerRow.length === 0) return DEFAULT_CUSTOMER_EXTRA_COLS;
+  let companyCodeIdx = -1;
+  let bbgnDeliveryInfoIdx = -1;
+  let firstBbgnDateIdx = -1;
+  let customerFolderIdx = -1;
+  for (let i = 7; i < Math.min(headerRow.length, 15); i++) {
+    const h = (headerRow[i] ?? '')
+      .normalize('NFC')
+      .trim()
+      .toLocaleLowerCase('vi')
+      .replace(/\s+/g, ' ');
+    if (!h) continue;
+    if (h.includes('mã số doanh nghiệp') || h.includes('ma so doanh nghiep')) {
+      companyCodeIdx = i;
+    } else if (h.includes('địa điểm') || h.includes('dia diem') || h.includes('lh bbgn')) {
+      bbgnDeliveryInfoIdx = i;
+    } else if (h.includes('ngày lập bbgn') || h.includes('ngay lap bbgn')) {
+      firstBbgnDateIdx = i;
+    } else if (h.includes('thư mục') || h.includes('thu muc') || h.includes('folder')) {
+      customerFolderIdx = i;
+    }
+  }
+  return {
+    companyCodeIdx: companyCodeIdx >= 0 ? companyCodeIdx : DEFAULT_CUSTOMER_EXTRA_COLS.companyCodeIdx,
+    bbgnDeliveryInfoIdx:
+      bbgnDeliveryInfoIdx >= 0
+        ? bbgnDeliveryInfoIdx
+        : DEFAULT_CUSTOMER_EXTRA_COLS.bbgnDeliveryInfoIdx,
+    firstBbgnDateIdx:
+      firstBbgnDateIdx >= 0 ? firstBbgnDateIdx : DEFAULT_CUSTOMER_EXTRA_COLS.firstBbgnDateIdx,
+    customerFolderIdx:
+      customerFolderIdx >= 0 ? customerFolderIdx : DEFAULT_CUSTOMER_EXTRA_COLS.customerFolderIdx,
+  };
+}
+
+async function ensureCustomerBbgnColumns(
+  spreadsheetId: string,
+  sheetId: number | undefined,
+  sheetTitle: string,
+  accessToken: string,
+  allTabs?: SheetMetadata['allTabs']
+): Promise<{
+  companyCodeIdx: number;
+  bbgnDeliveryInfoIdx: number;
+  firstBbgnDateIdx: number;
+  customerFolderIdx: number;
+}> {
+  const matchedTab = allTabs?.find((t) => t.title === sheetTitle);
+  const currentCols = matchedTab?.columnCount ?? 0;
+  if (typeof sheetId === 'number' && currentCols > 0 && currentCols < 11) {
+    await resizeSheetGrid(
+      spreadsheetId,
+      sheetId,
+      Math.max(matchedTab?.rowCount ?? 1000, 1000),
+      11,
+      accessToken
+    );
+  }
+  try {
+    const headerRange = formatSheetRange(sheetTitle, 'H1:K1');
+    interface RawValues {
+      values?: string[][];
+    }
+    const existing = await sheetsFetch<RawValues>(
+      `${SHEETS_API_BASE}/${spreadsheetId}/values/${encodeURIComponent(headerRange)}`,
+      accessToken
+    );
+    const rawHeaders = [
+      (existing.values?.[0]?.[0] ?? '').trim(),
+      (existing.values?.[0]?.[1] ?? '').trim(),
+      (existing.values?.[0]?.[2] ?? '').trim(),
+      (existing.values?.[0]?.[3] ?? '').trim(),
+    ];
+    let dirty = false;
+    // Rename legacy header "Ngày lập BBGN" -> "Ngày lập BBGN-HĐ" in-place without scrambling data
+    const nextHeaders = rawHeaders.map((val) => {
+      const norm = val.normalize('NFC').trim().toLocaleLowerCase('vi').replace(/\s+/g, ' ');
+      if (norm === 'ngày lập bbgn' || norm === 'ngay lap bbgn') {
+        dirty = true;
+        return 'Ngày lập BBGN-HĐ';
+      }
+      return val;
+    });
+    const presentNorms = new Set(
+      nextHeaders.map((val) => val.normalize('NFC').trim().toLocaleLowerCase('vi').replace(/\s+/g, ' '))
+    );
+    const defaultHeaders = [
+      SHEET_HEADERS[7]!,
+      SHEET_HEADERS[8]!,
+      SHEET_HEADERS[9]!,
+      SHEET_HEADERS[10]!,
+    ];
+    for (let i = 0; i < 4; i++) {
+      if (!nextHeaders[i]) {
+        const preferred = defaultHeaders[i]!;
+        const prefNorm = preferred.toLocaleLowerCase('vi');
+        const fill = !presentNorms.has(prefNorm)
+          ? preferred
+          : defaultHeaders.find((cand) => !presentNorms.has(cand.toLocaleLowerCase('vi'))) ?? preferred;
+        nextHeaders[i] = fill;
+        presentNorms.add(fill.toLocaleLowerCase('vi'));
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      await sheetsFetch(
+        `${SHEETS_API_BASE}/${spreadsheetId}/values/${encodeURIComponent(
+          headerRange
+        )}?valueInputOption=RAW`,
+        accessToken,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ values: [nextHeaders] }),
+        }
+      );
+    }
+    return resolveCustomerExtraColumnIndices(['', '', '', '', '', '', '', ...nextHeaders]);
+  } catch {
+    return DEFAULT_CUSTOMER_EXTRA_COLS;
+  }
+}
+
 export async function appendCustomerToSheet(params: {
   spreadsheetUrlOrId: string;
   accessToken: string;
@@ -405,6 +560,10 @@ export async function appendCustomerToSheet(params: {
     address: string;
     phone: string;
     email: string;
+    bbgnDeliveryInfo?: string;
+    firstBbgnDate?: string;
+    companyCode?: string;
+    customerFolder?: string;
   };
 }): Promise<{ metadata: SheetMetadata; appendedRowNumber: number }> {
   const { metadata, hasHeader, customers } = await fetchCustomersFromSheet(
@@ -416,11 +575,21 @@ export async function appendCustomerToSheet(params: {
   // Format Tax Code (col C) and Phone (col F) as Plain Text so leading zeros are preserved
   await formatTaxAndPhoneColumnsAsText(metadata.spreadsheetId, metadata.sheetId, params.accessToken);
 
+  const hasExtraCols =
+    Boolean(params.row.bbgnDeliveryInfo) ||
+    Boolean(params.row.firstBbgnDate) ||
+    Boolean(params.row.companyCode) ||
+    Boolean(params.row.customerFolder);
+
+  let colMap = DEFAULT_CUSTOMER_EXTRA_COLS;
   // If sheet is completely empty, write header row first
   if (!hasHeader && customers.length === 0) {
+    if ((metadata.allTabs.find((t) => t.title === metadata.sheetTitle)?.columnCount ?? 0) < 11) {
+      await resizeSheetGrid(metadata.spreadsheetId, metadata.sheetId, 1000, 11, params.accessToken);
+    }
     await sheetsFetch(
       `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
-        formatSheetRange(metadata.sheetTitle, 'A1:G1')
+        formatSheetRange(metadata.sheetTitle, 'A1:K1')
       )}?valueInputOption=RAW`,
       params.accessToken,
       {
@@ -428,17 +597,46 @@ export async function appendCustomerToSheet(params: {
         body: JSON.stringify({ values: [SHEET_HEADERS] }),
       }
     );
+  } else if (hasExtraCols) {
+    colMap = await ensureCustomerBbgnColumns(
+      metadata.spreadsheetId,
+      metadata.sheetId,
+      metadata.sheetTitle,
+      params.accessToken,
+      metadata.allTabs
+    );
   }
 
-  const rowValues = [
-    params.row.dateAdded,
-    params.row.addedBy,
-    params.row.taxCode,
-    params.row.companyName,
-    params.row.address,
-    params.row.phone,
-    params.row.email,
-  ];
+  let rowValues: string[];
+  if (hasExtraCols) {
+    rowValues = [
+      params.row.dateAdded,
+      params.row.addedBy,
+      params.row.taxCode,
+      params.row.companyName,
+      params.row.address,
+      params.row.phone,
+      params.row.email,
+      '',
+      '',
+      '',
+      '',
+    ];
+    rowValues[colMap.companyCodeIdx] = params.row.companyCode ?? '';
+    rowValues[colMap.bbgnDeliveryInfoIdx] = params.row.bbgnDeliveryInfo ?? '';
+    rowValues[colMap.firstBbgnDateIdx] = params.row.firstBbgnDate ?? '';
+    rowValues[colMap.customerFolderIdx] = params.row.customerFolder ?? '';
+  } else {
+    rowValues = [
+      params.row.dateAdded,
+      params.row.addedBy,
+      params.row.taxCode,
+      params.row.companyName,
+      params.row.address,
+      params.row.phone,
+      params.row.email,
+    ];
+  }
 
   interface AppendResponse {
     updates?: {
@@ -446,9 +644,10 @@ export async function appendCustomerToSheet(params: {
     };
   }
 
+  const appendRange = hasExtraCols ? 'A:K' : 'A:G';
   const appendRes = await sheetsFetch<AppendResponse>(
     `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
-      formatSheetRange(metadata.sheetTitle, 'A:G')
+      formatSheetRange(metadata.sheetTitle, appendRange)
     )}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
     params.accessToken,
     {
@@ -469,6 +668,8 @@ export async function updateCustomerRowInSheet(params: {
   sheetTitle: string;
   rowNumber: number;
   accessToken: string;
+  allTabs?: SheetMetadata['allTabs'];
+  expectedTaxCode?: string;
   row: {
     dateAdded: string;
     addedBy: string;
@@ -477,10 +678,34 @@ export async function updateCustomerRowInSheet(params: {
     address: string;
     phone: string;
     email: string;
+    bbgnDeliveryInfo?: string;
+    firstBbgnDate?: string;
+    companyCode?: string;
+    customerFolder?: string;
   };
 }): Promise<void> {
   if (typeof params.sheetId === 'number') {
     await formatTaxAndPhoneColumnsAsText(params.spreadsheetId, params.sheetId, params.accessToken);
+  }
+
+  // Guard against shifted rows when multiple machines edit the customer sheet concurrently
+  if (params.expectedTaxCode !== undefined) {
+    const normExpected = params.expectedTaxCode.replace(/[^0-9A-Za-z]/g, '').toUpperCase();
+    const checkRange = formatSheetRange(
+      params.sheetTitle,
+      `C${params.rowNumber}:C${params.rowNumber}`
+    );
+    const checkRes = await sheetsFetch<{ values?: string[][] }>(
+      `${SHEETS_API_BASE}/${params.spreadsheetId}/values/${encodeURIComponent(checkRange)}`,
+      params.accessToken
+    );
+    const actualRaw = (checkRes.values?.[0]?.[0] ?? '').trim();
+    const normActual = actualRaw.replace(/[^0-9A-Za-z]/g, '').toUpperCase();
+    if (normExpected && normActual && normActual !== normExpected) {
+      throw new SheetConflictError(
+        `Dòng #${params.rowNumber} trên Google Sheet DSKH đã thay đổi (MST hiện tại là "${actualRaw}", khác với "${params.expectedTaxCode}"). Vui lòng bấm Làm mới danh sách khách hàng rồi cập nhật lại để tránh ghi đè nhầm khách.`
+      );
+    }
   }
 
   const range = formatSheetRange(params.sheetTitle, `A${params.rowNumber}:G${params.rowNumber}`);
@@ -506,6 +731,120 @@ export async function updateCustomerRowInSheet(params: {
       }),
     }
   );
+
+  // Only update optional BBGN / Company Code / Customer Folder columns when explicitly provided
+  if (
+    params.row.bbgnDeliveryInfo !== undefined ||
+    params.row.firstBbgnDate !== undefined ||
+    params.row.companyCode !== undefined ||
+    params.row.customerFolder !== undefined
+  ) {
+    const colMap = await ensureCustomerBbgnColumns(
+      params.spreadsheetId,
+      params.sheetId,
+      params.sheetTitle,
+      params.accessToken,
+      params.allTabs
+    );
+    if (params.row.companyCode !== undefined) {
+      const colLetter = colIndexToLetter(colMap.companyCodeIdx);
+      const cellRange = formatSheetRange(params.sheetTitle, `${colLetter}${params.rowNumber}`);
+      await sheetsFetch(
+        `${SHEETS_API_BASE}/${params.spreadsheetId}/values/${encodeURIComponent(
+          cellRange
+        )}?valueInputOption=RAW`,
+        params.accessToken,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ values: [[params.row.companyCode]] }),
+        }
+      );
+    }
+    if (params.row.bbgnDeliveryInfo !== undefined) {
+      const colLetter = colIndexToLetter(colMap.bbgnDeliveryInfoIdx);
+      const cellRange = formatSheetRange(params.sheetTitle, `${colLetter}${params.rowNumber}`);
+      await sheetsFetch(
+        `${SHEETS_API_BASE}/${params.spreadsheetId}/values/${encodeURIComponent(
+          cellRange
+        )}?valueInputOption=RAW`,
+        params.accessToken,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ values: [[params.row.bbgnDeliveryInfo]] }),
+        }
+      );
+    }
+    if (params.row.firstBbgnDate !== undefined) {
+      const colLetter = colIndexToLetter(colMap.firstBbgnDateIdx);
+      const cellRange = formatSheetRange(params.sheetTitle, `${colLetter}${params.rowNumber}`);
+      await sheetsFetch(
+        `${SHEETS_API_BASE}/${params.spreadsheetId}/values/${encodeURIComponent(
+          cellRange
+        )}?valueInputOption=RAW`,
+        params.accessToken,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ values: [[params.row.firstBbgnDate]] }),
+        }
+      );
+    }
+    if (params.row.customerFolder !== undefined) {
+      const colLetter = colIndexToLetter(colMap.customerFolderIdx);
+      const cellRange = formatSheetRange(params.sheetTitle, `${colLetter}${params.rowNumber}`);
+      await sheetsFetch(
+        `${SHEETS_API_BASE}/${params.spreadsheetId}/values/${encodeURIComponent(
+          cellRange
+        )}?valueInputOption=RAW`,
+        params.accessToken,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ values: [[params.row.customerFolder]] }),
+        }
+      );
+    }
+  }
+}
+
+export async function setCustomerFirstBbgnDateIfEmpty(params: {
+  spreadsheetId: string;
+  sheetId?: number;
+  sheetTitle: string;
+  rowNumber: number;
+  accessToken: string;
+  dateVi: string;
+  allTabs?: SheetMetadata['allTabs'];
+}): Promise<{ updated: boolean; date: string }> {
+  const colMap = await ensureCustomerBbgnColumns(
+    params.spreadsheetId,
+    params.sheetId,
+    params.sheetTitle,
+    params.accessToken,
+    params.allTabs
+  );
+  const dateColLetter = colIndexToLetter(colMap.firstBbgnDateIdx);
+  const cellRange = formatSheetRange(params.sheetTitle, `${dateColLetter}${params.rowNumber}`);
+  interface RawValues {
+    values?: string[][];
+  }
+  const existingRes = await sheetsFetch<RawValues>(
+    `${SHEETS_API_BASE}/${params.spreadsheetId}/values/${encodeURIComponent(cellRange)}`,
+    params.accessToken
+  );
+  const current = (existingRes.values?.[0]?.[0] ?? '').trim();
+  if (current) {
+    return { updated: false, date: current };
+  }
+  await sheetsFetch(
+    `${SHEETS_API_BASE}/${params.spreadsheetId}/values/${encodeURIComponent(
+      cellRange
+    )}?valueInputOption=RAW`,
+    params.accessToken,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ values: [[params.dateVi]] }),
+    }
+  );
+  return { updated: true, date: params.dateVi };
 }
 
 export async function deleteCustomerRowFromSheet(params: {
@@ -565,7 +904,7 @@ export async function createCustomerSpreadsheet(accessToken: string): Promise<{
 
   await sheetsFetch(
     `${SHEETS_API_BASE}/${created.spreadsheetId}/values/${encodeURIComponent(
-      formatSheetRange('Khách hàng', 'A1:G1')
+      formatSheetRange('Khách hàng', 'A1:J1')
     )}?valueInputOption=RAW`,
     accessToken,
     {
@@ -618,14 +957,40 @@ function isQuotationHeaderRow(row: string[]): boolean {
 
 function parseNumericCell(raw: string | undefined): number {
   if (!raw) return 0;
-  const cleaned = String(raw).trim();
+  const cleaned = String(raw).trim().replace(/\s+/g, '');
   if (!cleaned) return 0;
-  // Support pure numeric string with decimal point or VN thousands dots
-  if (/^-?\d+(\.\d{1,2})?$/.test(cleaned)) {
-    return Math.round(Number.parseFloat(cleaned) || 0);
+
+  const isNegative = cleaned.startsWith('-');
+  const unsigned = cleaned.replace(/[^\d.,]/g, '');
+  if (!unsigned) return 0;
+
+  const dotCount = (unsigned.match(/\./g) || []).length;
+  const commaCount = (unsigned.match(/,/g) || []).length;
+
+  let normalized = unsigned;
+  if (dotCount > 0 && commaCount > 0) {
+    if (unsigned.lastIndexOf(',') > unsigned.lastIndexOf('.')) {
+      normalized = unsigned.replace(/\./g, '').replace(',', '.');
+    } else {
+      normalized = unsigned.replace(/,/g, '');
+    }
+  } else if (dotCount > 1) {
+    normalized = unsigned.replace(/\./g, '');
+  } else if (dotCount === 1) {
+    const [before = '', after = ''] = unsigned.split('.');
+    if (!/^0+$/.test(before) && after.length >= 3) {
+      normalized = unsigned.replace('.', '');
+    }
+  } else if (commaCount > 1) {
+    normalized = unsigned.replace(/,/g, '');
+  } else if (commaCount === 1) {
+    normalized = unsigned.replace(',', '.');
   }
-  const digits = cleaned.replace(/\D/g, '');
-  return digits ? Number.parseInt(digits, 10) || 0 : 0;
+
+  const parsed = Number.parseFloat(normalized);
+  if (!Number.isFinite(parsed)) return 0;
+  const signed = isNegative ? -parsed : parsed;
+  return Math.round(signed * 100) / 100;
 }
 
 async function formatQuotationTextColumns(
@@ -721,6 +1086,7 @@ function sortQuotationSheetRows(
     if (dimKey && !dimHeaderLookup.has(dimKey)) dimHeaderLookup.set(dimKey, idx);
   });
 
+  const dateCol = headerLookup.get('ngày báo giá') ?? 0;
   const taxCol = headerLookup.get('mã số thuế') ?? 2;
   const companyCol = headerLookup.get('tên công ty') ?? 3;
   const gradeCol = headerLookup.get('mác vật liệu') ?? headerLookup.get('mác') ?? 10;
@@ -805,9 +1171,21 @@ function sortQuotationSheetRows(
   };
 
   return rows
-    .map((row, idx) => ({ row, idx, root: find(idx) }))
+    .map((row, idx) => ({
+      row,
+      idx,
+      root: find(idx),
+      dateKey: normalizeDateKeyForCompare(row[dateCol]),
+    }))
     .sort((a, b) => {
-      // 1. Company group (MST / Tên CTY trùng nhau nằm sát nhau)
+      // 1. Ngày báo giá (cũ -> mới)
+      if (a.dateKey !== b.dateKey) {
+        if (!a.dateKey) return 1;
+        if (!b.dateKey) return -1;
+        return a.dateKey.localeCompare(b.dateKey);
+      }
+
+      // 2. Company group (MST / Tên CTY trùng nhau nằm sát nhau)
       if (a.root !== b.root) {
         const aHas = groupHasIdentity.get(a.root) ?? false;
         const bHas = groupHasIdentity.get(b.root) ?? false;
@@ -919,12 +1297,288 @@ async function ensureSheetTabExists(
   return { ...tab, created: true };
 }
 
+export const COMPACT_ITEMS_HEADERS = ['quote_key', 'updated_at', 'items_v1'] as const;
+
+const COMPACT_ITEMS_CELL_LIMIT = 40000;
+
+export function isDsHangMucTab(title: string): boolean {
+  return (title || '').trim().normalize('NFC').toLocaleLowerCase('vi').includes('_dshạngmục');
+}
+
+export function isDsDonHangTab(title: string): boolean {
+  return (title || '').trim().normalize('NFC').toLocaleLowerCase('vi').includes('_dsđơnhàng');
+}
+
+export function extractTabYear(title: string): number {
+  const match = /(20\d{2}|19\d{2})/.exec(title || '');
+  return match?.[1] ? Number.parseInt(match[1], 10) : 0;
+}
+
+export function compareUnifiedTabTitles(aTitle: string, bTitle: string): number {
+  const aIsOrder = isDsDonHangTab(aTitle);
+  const aIsItem = isDsHangMucTab(aTitle);
+  const bIsOrder = isDsDonHangTab(bTitle);
+  const bIsItem = isDsHangMucTab(bTitle);
+  const aManaged = aIsOrder || aIsItem;
+  const bManaged = bIsOrder || bIsItem;
+
+  if (aManaged && !bManaged) return -1;
+  if (!aManaged && bManaged) return 1;
+  if (aManaged && bManaged) {
+    const yearDiff = extractTabYear(bTitle) - extractTabYear(aTitle);
+    if (yearDiff !== 0) return yearDiff;
+    if (aIsOrder && bIsItem) return -1;
+    if (aIsItem && bIsOrder) return 1;
+  }
+  return aTitle.localeCompare(bTitle, 'vi');
+}
+
+export async function sortUnifiedTabsInSpreadsheet(
+  spreadsheetUrlOrId: string,
+  accessToken: string
+): Promise<{ metadata: SheetMetadata; reordered: boolean }> {
+  const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken, undefined, {
+    skipCache: true,
+  });
+  const managed = metadata.allTabs.filter(
+    (t) => isDsDonHangTab(t.title) || isDsHangMucTab(t.title)
+  );
+  if (managed.length < 2) {
+    return { metadata, reordered: false };
+  }
+  const desiredOrder = [
+    ...[...managed].sort((a, b) => compareUnifiedTabTitles(a.title, b.title)),
+    ...metadata.allTabs.filter((t) => !isDsDonHangTab(t.title) && !isDsHangMucTab(t.title)),
+  ];
+  const alreadySorted = desiredOrder.every((t, idx) => metadata.allTabs[idx]?.sheetId === t.sheetId);
+  if (alreadySorted) {
+    return { metadata, reordered: false };
+  }
+
+  const requests = desiredOrder.map((t, index) => ({
+    updateSheetProperties: {
+      properties: { sheetId: t.sheetId, index },
+      fields: 'index',
+    },
+  }));
+  await sheetsFetch(
+    `${SHEETS_API_BASE}/${metadata.spreadsheetId}:batchUpdate`,
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({ requests }),
+    }
+  );
+  invalidateSpreadsheetMetadataCache(spreadsheetUrlOrId);
+  const refreshed = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken, undefined, {
+    skipCache: true,
+  });
+  return { metadata: refreshed, reordered: true };
+}
+
+function isCompactItemsHeaderRow(row: string[]): boolean {
+  const c0 = normalizeHeaderCell(row[0] ?? '');
+  const c2 = normalizeHeaderCell(row[2] ?? '');
+  return c0 === 'quote_key' || c2 === 'items_v1';
+}
+
+type CompactItemTuple = Array<string | number | Record<string, string>>;
+
+function encodeCompactItemTuple(r: Omit<QuotationHistoryRecord, 'id' | 'rowNumber'>): CompactItemTuple {
+  const dimsObj = r.dimsMap && Object.keys(r.dimsMap).length > 0 ? r.dimsMap : '';
+  const tuple: CompactItemTuple = [
+    r.itemName ?? '',
+    r.unit ?? '',
+    r.quantity ?? '',
+    Number(r.unitPrice) || 0,
+    r.vatLabel ?? '',
+    Number(r.lineTotal) || 0,
+    r.materialGrade ?? '',
+    r.materialShape ?? '',
+    r.dimensions ?? '',
+    dimsObj,
+    r.supplierName ?? '',
+    r.supplierQty ?? '',
+    r.supplierWeight ?? '',
+    r.supplierPriceMode ?? '',
+    Number(r.supplierUnitPrice) || 0,
+  ];
+  while (tuple.length > 1) {
+    const last = tuple[tuple.length - 1];
+    if (last === '' || last === 0) tuple.pop();
+    else break;
+  }
+  return tuple;
+}
+
+function buildCompactRowsForQuote(
+  quoteKey: string,
+  updatedAt: string,
+  rows: Array<Omit<QuotationHistoryRecord, 'id' | 'rowNumber'>>
+): Array<[string, string, string]> {
+  if (rows.length === 0) return [];
+  const head = rows[0]!;
+  const tuples = rows.map(encodeCompactItemTuple);
+
+  const chunks: CompactItemTuple[][] = [];
+  let current: CompactItemTuple[] = [];
+  const baseOverhead =
+    JSON.stringify([1, head.quoteDate ?? '', head.quoteNumber ?? '', head.customerTaxCode ?? '', head.customerName ?? '', []]).length;
+  let currentLen = baseOverhead;
+
+  for (const t of tuples) {
+    const tStr = JSON.stringify(t);
+    if (current.length > 0 && currentLen + tStr.length + 1 > COMPACT_ITEMS_CELL_LIMIT) {
+      chunks.push(current);
+      current = [t];
+      currentLen = baseOverhead + tStr.length;
+    } else {
+      current.push(t);
+      currentLen += tStr.length + 1;
+    }
+  }
+  if (current.length > 0) chunks.push(current);
+
+  return chunks.map((chunk, idx) => {
+    const rowKey = idx === 0 ? quoteKey : `${quoteKey}#${idx + 1}`;
+    const payload = JSON.stringify([
+      1,
+      head.quoteDate ?? '',
+      head.quoteNumber ?? '',
+      head.customerTaxCode ?? '',
+      head.customerName ?? '',
+      chunk,
+    ]);
+    return [rowKey, updatedAt, payload];
+  });
+}
+
+function parseCompactItemRowsFromTab(
+  tab: { sheetId: number; title: string },
+  rawRows: string[][]
+): QuotationHistoryRecord[] {
+  const out: QuotationHistoryRecord[] = [];
+  for (let i = 1; i < rawRows.length; i++) {
+    const row = rawRows[i];
+    if (!row) continue;
+    const rawJson = (row[2] ?? '').trim();
+    if (!rawJson) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(parsed) || parsed[0] !== 1 || !Array.isArray(parsed[5])) continue;
+    const quoteDate = String(parsed[1] ?? '');
+    const quoteNumber = String(parsed[2] ?? '');
+    const customerTaxCode = String(parsed[3] ?? '');
+    const customerName = String(parsed[4] ?? '');
+    const items = parsed[5] as unknown[];
+
+    for (let j = 0; j < items.length; j++) {
+      const tuple = items[j];
+      if (!Array.isArray(tuple)) continue;
+      const rawDimsMap = tuple[9];
+      const dimsMap =
+        rawDimsMap && typeof rawDimsMap === 'object' && !Array.isArray(rawDimsMap)
+          ? (rawDimsMap as Record<string, string>)
+          : undefined;
+      const supplierName = String(tuple[10] ?? '');
+      const supplierQty = String(tuple[11] ?? '');
+      const supplierWeight = String(tuple[12] ?? '');
+      const rawMode = String(tuple[13] ?? '');
+      const supplierPriceMode: 'kg' | 'pcs' | '' =
+        rawMode === 'kg' ? 'kg' : rawMode === 'pcs' ? 'pcs' : '';
+      const supplierUnitPrice = Number(tuple[14] ?? 0) || 0;
+
+      out.push({
+        id: `qhc-${tab.sheetId}-${i + 1}-${j}`,
+        rowNumber: i + 1,
+        quoteDate,
+        quoteNumber,
+        customerTaxCode,
+        customerName,
+        itemName: String(tuple[0] ?? ''),
+        unit: String(tuple[1] ?? ''),
+        quantity: String(tuple[2] ?? ''),
+        unitPrice: Number(tuple[3] ?? 0) || 0,
+        vatLabel: String(tuple[4] ?? ''),
+        lineTotal: Number(tuple[5] ?? 0) || 0,
+        materialGrade: String(tuple[6] ?? ''),
+        materialShape: String(tuple[7] ?? ''),
+        dimensions: String(tuple[8] ?? ''),
+        ...(dimsMap && Object.keys(dimsMap).length > 0 ? { dimsMap } : {}),
+        ...(supplierName ? { supplierName } : {}),
+        ...(supplierQty ? { supplierQty } : {}),
+        ...(supplierWeight ? { supplierWeight } : {}),
+        ...(supplierPriceMode ? { supplierPriceMode } : {}),
+        ...(supplierUnitPrice > 0 ? { supplierUnitPrice } : {}),
+      });
+    }
+  }
+  return out;
+}
+
+export async function createSheetTabWithHeaders(
+  spreadsheetUrlOrId: string,
+  accessToken: string,
+  tabTitle: string,
+  headers: readonly string[]
+): Promise<{ metadata: SheetMetadata; tabTitle: string; created: boolean }> {
+  const trimmed = tabTitle.trim();
+  if (!trimmed) {
+    throw new Error('Vui lòng nhập tên sheet mới.');
+  }
+  const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken, undefined, {
+    skipCache: true,
+  });
+  const allTabs = [...metadata.allTabs];
+  const colCount = Math.max(4, headers.length);
+  const tab = await ensureSheetTabExists(
+    metadata.spreadsheetId,
+    accessToken,
+    trimmed,
+    allTabs,
+    2,
+    colCount
+  );
+  if (tab.created && headers.length > 0) {
+    const endCol = colIndexToLetter(headers.length - 1);
+    await sheetsFetch(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+        formatSheetRange(tab.title, `A1:${endCol}1`)
+      )}?valueInputOption=RAW`,
+      accessToken,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ values: [[...headers]] }),
+      }
+    );
+  }
+  invalidateSpreadsheetMetadataCache(spreadsheetUrlOrId);
+  if (isDsDonHangTab(tab.title) || isDsHangMucTab(tab.title)) {
+    try {
+      await sortUnifiedTabsInSpreadsheet(spreadsheetUrlOrId, accessToken);
+    } catch {
+      // Non-fatal: tab was already created successfully
+    }
+  }
+  const refreshed = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken, tab.title, {
+    skipCache: true,
+  });
+  return { metadata: refreshed, tabTitle: tab.title, created: tab.created };
+}
+
 function parseQuotationRowsFromTab(
   tab: { sheetId: number; title: string },
   rawRows: string[][]
 ): QuotationHistoryRecord[] {
   if (rawRows.length === 0) return [];
   const headerRow = rawRows[0] ?? [];
+  if (isCompactItemsHeaderRow(headerRow)) {
+    return parseCompactItemRowsFromTab(tab, rawRows);
+  }
   if (!isQuotationHeaderRow(headerRow)) return [];
 
   const headerIndex = new Map<string, number>();
@@ -1074,7 +1728,8 @@ function parseQuotationRowsFromTab(
 export async function fetchQuotationHistoryFromSheet(
   spreadsheetUrlOrId: string,
   accessToken: string,
-  preferredSheetTitle?: string
+  preferredSheetTitle?: string,
+  options?: { singleTabOnly?: boolean }
 ): Promise<{
   metadata: SheetMetadata;
   records: QuotationHistoryRecord[];
@@ -1096,7 +1751,14 @@ export async function fetchQuotationHistoryFromSheet(
     }>;
   }
 
-  const candidateTabs = metadata.allTabs.filter((tab) => !tab.title.trim().startsWith('_'));
+  let candidateTabs = metadata.allTabs.filter((tab) => !tab.title.trim().startsWith('_'));
+  if (options?.singleTabOnly && preferredSheetTitle?.trim()) {
+    const normPref = preferredSheetTitle.trim().normalize('NFC').toLocaleLowerCase('vi');
+    const matched = metadata.allTabs.filter(
+      (tab) => tab.title.trim().normalize('NFC').toLocaleLowerCase('vi') === normPref
+    );
+    candidateTabs = matched;
+  }
   const allRecords: QuotationHistoryRecord[] = [];
   let foundAnyHeader = false;
   const BATCH_SIZE = 20;
@@ -1119,7 +1781,10 @@ export async function fetchQuotationHistoryFromSheet(
       for (let i = 0; i < chunk.length; i++) {
         const tab = chunk[i]!;
         const rawRows = valueRanges[i]?.values ?? [];
-        if (rawRows.length > 0 && isQuotationHeaderRow(rawRows[0] ?? [])) {
+        if (
+          rawRows.length > 0 &&
+          (isCompactItemsHeaderRow(rawRows[0] ?? []) || isQuotationHeaderRow(rawRows[0] ?? []))
+        ) {
           foundAnyHeader = true;
         }
         allRecords.push(...parseQuotationRowsFromTab(tab, rawRows));
@@ -1136,7 +1801,10 @@ export async function fetchQuotationHistoryFromSheet(
             accessToken
           );
           const rawRows = data.values ?? [];
-          if (rawRows.length > 0 && isQuotationHeaderRow(rawRows[0] ?? [])) {
+          if (
+            rawRows.length > 0 &&
+            (isCompactItemsHeaderRow(rawRows[0] ?? []) || isQuotationHeaderRow(rawRows[0] ?? []))
+          ) {
             foundAnyHeader = true;
           }
           allRecords.push(...parseQuotationRowsFromTab(tab, rawRows));
@@ -1196,6 +1864,153 @@ export async function appendQuotationHistoryToSheet(params: {
     params.preferredSheetTitle
   );
 
+  // Single-sheet compact encoded mode for _DSHạngMục tabs
+  if (params.preferredSheetTitle?.trim() && isDsHangMucTab(params.preferredSheetTitle)) {
+    const targetTitle = params.preferredSheetTitle.trim();
+    const allTabs = [...metadata.allTabs];
+    const tab = await ensureSheetTabExists(
+      metadata.spreadsheetId,
+      params.accessToken,
+      targetTitle,
+      allTabs,
+      2,
+      3
+    );
+
+    const readRes = await sheetsFetch<{ values?: string[][] }>(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+        formatSheetRange(tab.title, `A1:C${Math.max(2, tab.rowCount)}`)
+      )}`,
+      params.accessToken
+    );
+    const existingValues = readRes.values ?? [];
+    const hasHeader =
+      existingValues.length > 0 && isCompactItemsHeaderRow(existingValues[0] ?? []);
+    if (!hasHeader && existingValues.length === 0) {
+      await sheetsFetch(
+        `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+          formatSheetRange(tab.title, 'A1:C1')
+        )}?valueInputOption=RAW`,
+        params.accessToken,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ values: [[...COMPACT_ITEMS_HEADERS]] }),
+        }
+      );
+    }
+
+    const groupedByQuote = new Map<string, Array<Omit<QuotationHistoryRecord, 'id' | 'rowNumber'>>>();
+    for (const r of params.rows) {
+      const qKey = makeQuoteIdentityKey(r.quoteDate, r.quoteNumber) || `quote:${r.customerTaxCode || r.customerName}`;
+      const list = groupedByQuote.get(qKey);
+      if (list) list.push(r);
+      else groupedByQuote.set(qKey, [r]);
+    }
+
+    const existingRowByBaseKey = new Map<string, Array<{ rowNumber: number; key: string; payload: string }>>();
+    for (let i = hasHeader ? 1 : 0; i < existingValues.length; i++) {
+      const r = existingValues[i];
+      if (!r) continue;
+      const k = (r[0] ?? '').trim();
+      if (!k) continue;
+      const baseKey = k.replace(/#\d+$/, '');
+      const list = existingRowByBaseKey.get(baseKey);
+      const entry = { rowNumber: i + 1, key: k, payload: r[2] ?? '' };
+      if (list) list.push(entry);
+      else existingRowByBaseKey.set(baseKey, [entry]);
+    }
+
+    const nowIso = new Date().toISOString();
+    const updateData: Array<{ range: string; values: string[][] }> = [];
+    const appendRows: Array<[string, string, string]> = [];
+    let addedCount = 0;
+    let updatedCount = 0;
+    let unchangedCount = 0;
+
+    for (const [qKey, qRows] of groupedByQuote.entries()) {
+      const encodedRows = buildCompactRowsForQuote(qKey, nowIso, qRows);
+      const existingEntries = existingRowByBaseKey.get(qKey) ?? [];
+      if (existingEntries.length === 0) {
+        appendRows.push(...encodedRows);
+        addedCount += qRows.length;
+        continue;
+      }
+      const sameAll =
+        existingEntries.length === encodedRows.length &&
+        encodedRows.every((er, idx) => existingEntries[idx]?.payload === er[2]);
+      if (sameAll) {
+        unchangedCount += qRows.length;
+        continue;
+      }
+      for (let idx = 0; idx < encodedRows.length; idx++) {
+        const er = encodedRows[idx]!;
+        const old = existingEntries[idx];
+        if (old) {
+          updateData.push({
+            range: formatSheetRange(tab.title, `A${old.rowNumber}:C${old.rowNumber}`),
+            values: [er],
+          });
+        } else {
+          appendRows.push(er);
+        }
+      }
+      // Clear any leftover extra chunk rows for this quote
+      for (let idx = encodedRows.length; idx < existingEntries.length; idx++) {
+        const old = existingEntries[idx]!;
+        updateData.push({
+          range: formatSheetRange(tab.title, `A${old.rowNumber}:C${old.rowNumber}`),
+          values: [['', '', '']],
+        });
+      }
+      updatedCount += qRows.length;
+    }
+
+    if (updateData.length > 0) {
+      await sheetsFetch(
+        `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values:batchUpdate`,
+        params.accessToken,
+        {
+          method: 'POST',
+          body: JSON.stringify({ valueInputOption: 'RAW', data: updateData }),
+        }
+      );
+    }
+    if (appendRows.length > 0) {
+      await sheetsFetch(
+        `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+          formatSheetRange(tab.title, 'A:C')
+        )}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+        params.accessToken,
+        {
+          method: 'POST',
+          body: JSON.stringify({ values: appendRows }),
+        }
+      );
+    }
+
+    invalidateSpreadsheetMetadataCache(params.spreadsheetUrlOrId);
+    const refreshedMeta = await getSpreadsheetMetadata(
+      params.spreadsheetUrlOrId,
+      params.accessToken,
+      tab.title
+    );
+    return {
+      metadata: refreshedMeta,
+      addedCount,
+      updatedCount,
+      unchangedCount,
+      tabSummaries: [
+        {
+          title: tab.title,
+          count: params.rows.length,
+          added: addedCount,
+          updated: updatedCount,
+          unchanged: unchangedCount,
+        },
+      ],
+    };
+  }
+
   // Group rows by Dạng vật liệu (each shape maps to its own sheet tab)
   const grouped = new Map<string, Array<Omit<QuotationHistoryRecord, 'id' | 'rowNumber'>>>();
   for (const row of params.rows) {
@@ -1243,6 +2058,8 @@ export async function appendQuotationHistoryToSheet(params: {
 
     let effectiveHeaders = [...canonicalHeaders];
     const existingDataRows: Array<Array<string | number>> = [];
+    const existingSheetRowNumbers: number[] = [];
+    let headerMatchesExisting = false;
 
     if (!tab.created) {
       const readLastCol = colIndexToLetter(
@@ -1264,6 +2081,11 @@ export async function appendQuotationHistoryToSheet(params: {
           return norm && !canonicalNormSet.has(norm);
         });
         effectiveHeaders = [...canonicalHeaders, ...extraHeaders];
+        headerMatchesExisting =
+          firstRow.length === effectiveHeaders.length &&
+          firstRow.every(
+            (h, i) => normalizeHeaderCell(h) === normalizeHeaderCell(effectiveHeaders[i] ?? '')
+          );
 
         // Map existing rows into effectiveHeaders order so legacy/reordered columns are preserved cleanly
         const oldHeaderIdx = new Map<string, number>();
@@ -1280,13 +2102,16 @@ export async function appendQuotationHistoryToSheet(params: {
             return oldIdx !== undefined ? (row[oldIdx] ?? '') : '';
           });
           existingDataRows.push(mapped);
+          existingSheetRowNumbers.push(i + 1);
         }
       } else {
         // Keep any non-empty rows untouched in canonical order if header wasn't present
-        for (const row of rawRows) {
+        for (let i = 0; i < rawRows.length; i++) {
+          const row = rawRows[i];
           if (!row || row.every((cell) => !String(cell || '').trim())) continue;
-          const padded = effectiveHeaders.map((_, i) => row[i] ?? '');
+          const padded = effectiveHeaders.map((_, colIdx) => row[colIdx] ?? '');
           existingDataRows.push(padded);
+          existingSheetRowNumbers.push(i + 1);
         }
       }
     }
@@ -1325,6 +2150,12 @@ export async function appendQuotationHistoryToSheet(params: {
     );
     const itemNameColIdx = canonicalHeaders.findIndex(
       (h) => normalizeHeaderCell(h) === 'tên hạng mục'
+    );
+    const taxColIdx = canonicalHeaders.findIndex(
+      (h) => normalizeHeaderCell(h) === 'mã số thuế'
+    );
+    const companyColIdx = canonicalHeaders.findIndex(
+      (h) => normalizeHeaderCell(h) === 'tên công ty'
     );
     const gradeColIdx = canonicalHeaders.findIndex(
       (h) => normalizeHeaderCell(h) === 'mác vật liệu'
@@ -1379,6 +2210,8 @@ export async function appendQuotationHistoryToSheet(params: {
       return `${name}||${grade}||${dims.join('x')}`;
     };
 
+    const updatedIndices = new Set<number>();
+
     const applyUpdateInPlace = (existingIdx: number, incoming: Array<string | number>) => {
       const target = existingDataRows[existingIdx];
       if (!target) return;
@@ -1388,6 +2221,7 @@ export async function appendQuotationHistoryToSheet(params: {
         merged[c] = incoming[c] ?? '';
       }
       existingDataRows[existingIdx] = merged;
+      updatedIndices.add(existingIdx);
     };
 
     // Index existing rows by (quoteDate, quoteNumber)
@@ -1500,56 +2334,223 @@ export async function appendQuotationHistoryToSheet(params: {
       continue;
     }
 
-    // Keep original row order when only updating existing rows in place
-    const finalRows =
-      addedRows.length > 0
-        ? sortQuotationSheetRows([...existingDataRows, ...addedRows], effectiveHeaders, dimFields)
-        : existingDataRows;
-
-    const targetRowCount = 1 + finalRows.length;
-    const targetColCount = Math.max(effectiveHeaders.length, tab.columnCount);
     const writeLastCol = colIndexToLetter(effectiveHeaders.length - 1);
+    const targetColCount = Math.max(effectiveHeaders.length, tab.columnCount);
+    let nextTabRowCount = tab.rowCount;
 
-    // Grow sheet grid before writing if needed
-    if (targetRowCount > tab.rowCount || targetColCount > tab.columnCount) {
-      await resizeSheetGrid(
-        metadata.spreadsheetId,
-        tab.sheetId,
-        Math.max(targetRowCount, tab.rowCount),
-        targetColCount,
-        params.accessToken
+    if (!headerMatchesExisting) {
+      // Brand new tab or schema changed -> write full header + sorted data once
+      const finalRows = sortQuotationSheetRows(
+        [...existingDataRows, ...addedRows],
+        effectiveHeaders,
+        dimFields
       );
-    }
+      const targetRowCount = 1 + finalRows.length;
 
-    await sheetsFetch(
-      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
-        formatSheetRange(tab.title, `A1:${writeLastCol}${targetRowCount}`)
-      )}?valueInputOption=RAW`,
-      params.accessToken,
-      {
-        method: 'PUT',
-        body: JSON.stringify({ values: [effectiveHeaders, ...finalRows] }),
+      if (targetRowCount > tab.rowCount || targetColCount > tab.columnCount) {
+        await resizeSheetGrid(
+          metadata.spreadsheetId,
+          tab.sheetId,
+          Math.max(targetRowCount, tab.rowCount),
+          targetColCount,
+          params.accessToken
+        );
       }
-    );
 
-    // Trim unused trailing rows so the sheet only contains header + real data rows
-    if (targetRowCount < tab.rowCount) {
-      await resizeSheetGrid(
-        metadata.spreadsheetId,
-        tab.sheetId,
-        targetRowCount,
-        targetColCount,
-        params.accessToken
+      await sheetsFetch(
+        `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+          formatSheetRange(tab.title, `A1:${writeLastCol}${targetRowCount}`)
+        )}?valueInputOption=RAW`,
+        params.accessToken,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ values: [effectiveHeaders, ...finalRows] }),
+        }
       );
+
+      if (targetRowCount < tab.rowCount) {
+        await resizeSheetGrid(
+          metadata.spreadsheetId,
+          tab.sheetId,
+          targetRowCount,
+          targetColCount,
+          params.accessToken
+        );
+      }
+      nextTabRowCount = targetRowCount;
+      await formatQuotationTextColumns(metadata.spreadsheetId, tab.sheetId, params.accessToken);
+    } else {
+      // Fast surgical path: update only modified rows, insert only new rows in quoteDate order
+      if (updatedIndices.size > 0) {
+        const updateData = Array.from(updatedIndices)
+          .sort((a, b) => a - b)
+          .map((idx) => {
+            const sheetRow = existingSheetRowNumbers[idx]!;
+            return {
+              range: formatSheetRange(tab.title, `A${sheetRow}:${writeLastCol}${sheetRow}`),
+              values: [existingDataRows[idx]!],
+            };
+          });
+        await sheetsFetch(
+          `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values:batchUpdate`,
+          params.accessToken,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              valueInputOption: 'RAW',
+              data: updateData,
+            }),
+          }
+        );
+      }
+
+      if (addedRows.length > 0) {
+        const sortedNewRows = sortQuotationSheetRows(addedRows, effectiveHeaders, dimFields);
+        const lastDataSheetRow =
+          existingSheetRowNumbers.length > 0
+            ? existingSheetRowNumbers[existingSheetRowNumbers.length - 1]!
+            : 1;
+
+        const findInsertBeforeRow = (newRow: Array<string | number>): number => {
+          const newDate = normalizeDateKeyForCompare(newRow[dateColIdx]);
+          if (!newDate) return lastDataSheetRow + 1;
+          const newCompany =
+            normalizeCompanyNameKey(companyColIdx >= 0 ? newRow[companyColIdx] : '') ||
+            normalizeTaxKey(taxColIdx >= 0 ? newRow[taxColIdx] : '');
+          const newGrade = normalizeGradeKey(
+            gradeColIdx >= 0 ? String(newRow[gradeColIdx] ?? '') : ''
+          );
+
+          for (let i = 0; i < existingDataRows.length; i++) {
+            const exRow = existingDataRows[i]!;
+            const exDate = normalizeDateKeyForCompare(exRow[dateColIdx]);
+            if (!exDate) {
+              return existingSheetRowNumbers[i]!;
+            }
+            const dateCmp = newDate.localeCompare(exDate);
+            if (dateCmp < 0) return existingSheetRowNumbers[i]!;
+            if (dateCmp > 0) continue;
+
+            const exCompany =
+              normalizeCompanyNameKey(companyColIdx >= 0 ? exRow[companyColIdx] : '') ||
+              normalizeTaxKey(taxColIdx >= 0 ? exRow[taxColIdx] : '');
+            const companyCmp = newCompany.localeCompare(exCompany, 'vi', {
+              numeric: true,
+              sensitivity: 'base',
+            });
+            if (companyCmp < 0) return existingSheetRowNumbers[i]!;
+            if (companyCmp > 0) continue;
+
+            const exGrade = normalizeGradeKey(
+              gradeColIdx >= 0 ? String(exRow[gradeColIdx] ?? '') : ''
+            );
+            const gradeCmp = newGrade.localeCompare(exGrade, 'vi', {
+              numeric: true,
+              sensitivity: 'base',
+            });
+            if (gradeCmp < 0) return existingSheetRowNumbers[i]!;
+          }
+          return lastDataSheetRow + 1;
+        };
+
+        const groupMap = new Map<number, Array<Array<string | number>>>();
+        const trailingRows: Array<Array<string | number>> = [];
+
+        for (const newRow of sortedNewRows) {
+          const insertBefore = findInsertBeforeRow(newRow);
+          if (insertBefore > lastDataSheetRow) {
+            trailingRows.push(newRow);
+          } else {
+            const list = groupMap.get(insertBefore);
+            if (list) list.push(newRow);
+            else groupMap.set(insertBefore, [newRow]);
+          }
+        }
+
+        const interiorGroups = Array.from(groupMap.entries())
+          .map(([insertBeforeRow, rows]) => ({ insertBeforeRow, rows }))
+          .sort((a, b) => a.insertBeforeRow - b.insertBeforeRow);
+
+        let totalInteriorInserted = 0;
+        if (interiorGroups.length > 0) {
+          const insertRequests = [...interiorGroups]
+            .sort((a, b) => b.insertBeforeRow - a.insertBeforeRow)
+            .map((group) => ({
+              insertDimension: {
+                range: {
+                  sheetId: tab.sheetId,
+                  dimension: 'ROWS',
+                  startIndex: group.insertBeforeRow - 1,
+                  endIndex: group.insertBeforeRow - 1 + group.rows.length,
+                },
+                inheritFromBefore: group.insertBeforeRow > 2,
+              },
+            }));
+          await sheetsFetch(
+            `${SHEETS_API_BASE}/${metadata.spreadsheetId}:batchUpdate`,
+            params.accessToken,
+            {
+              method: 'POST',
+              body: JSON.stringify({ requests: insertRequests }),
+            }
+          );
+          totalInteriorInserted = interiorGroups.reduce((sum, g) => sum + g.rows.length, 0);
+        }
+
+        const insertWriteData: Array<{ range: string; values: Array<Array<string | number>> }> = [];
+        let cumulativeShift = 0;
+        for (const group of interiorGroups) {
+          const startRow = group.insertBeforeRow + cumulativeShift;
+          const endRow = startRow + group.rows.length - 1;
+          insertWriteData.push({
+            range: formatSheetRange(tab.title, `A${startRow}:${writeLastCol}${endRow}`),
+            values: group.rows,
+          });
+          cumulativeShift += group.rows.length;
+        }
+
+        let currentRowCapacity = tab.rowCount + totalInteriorInserted;
+        if (trailingRows.length > 0) {
+          const startRow = lastDataSheetRow + 1 + cumulativeShift;
+          const endRow = startRow + trailingRows.length - 1;
+          if (endRow > currentRowCapacity) {
+            await resizeSheetGrid(
+              metadata.spreadsheetId,
+              tab.sheetId,
+              endRow,
+              targetColCount,
+              params.accessToken
+            );
+            currentRowCapacity = endRow;
+          }
+          insertWriteData.push({
+            range: formatSheetRange(tab.title, `A${startRow}:${writeLastCol}${endRow}`),
+            values: trailingRows,
+          });
+        }
+
+        await sheetsFetch(
+          `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values:batchUpdate`,
+          params.accessToken,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              valueInputOption: 'RAW',
+              data: insertWriteData,
+            }),
+          }
+        );
+
+        nextTabRowCount = currentRowCapacity;
+        await formatQuotationTextColumns(metadata.spreadsheetId, tab.sheetId, params.accessToken);
+      }
     }
 
     const tabEntry = allTabs.find((t) => t.sheetId === tab.sheetId);
     if (tabEntry) {
-      tabEntry.rowCount = targetRowCount;
+      tabEntry.rowCount = nextTabRowCount;
       tabEntry.columnCount = targetColCount;
     }
-
-    await formatQuotationTextColumns(metadata.spreadsheetId, tab.sheetId, params.accessToken);
 
     tabSummaries.push({
       title: tab.title,
@@ -1718,7 +2719,7 @@ export async function saveAppConfigToSheet(
 
 export const HISTORY_STORE_SHEET_TITLE = '_TitanQuoteStore';
 const HISTORY_STORE_CHUNK_SIZE = 45000;
-const HISTORY_STORE_HEADERS = ['id', 'updated_at', 'index', 'payload_v1'];
+export const HISTORY_STORE_HEADERS = ['id', 'updated_at', 'index', 'payload_v1'];
 
 export function buildArchivedQuoteId(draft: QuotationDraft): string {
   const num = draft.quoteNumber.trim().toUpperCase();
@@ -1727,8 +2728,15 @@ export function buildArchivedQuoteId(draft: QuotationDraft): string {
   return `DRAFT-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
 }
 
-function encodeDraftChunks(draft: QuotationDraft): string[] {
-  const json = JSON.stringify(draft);
+export function buildStandaloneBbgnId(bbgnNumber: string, bbgnDate: string): string {
+  const num = bbgnNumber.trim().toUpperCase();
+  const date = bbgnDate.trim();
+  if (num) return date ? `bbgn|${num}|${date}` : `bbgn|${num}`;
+  return `bbgn|DRAFT-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+}
+
+function encodePayloadChunks(payload: unknown): string[] {
+  const json = JSON.stringify(payload);
   if (json.length <= HISTORY_STORE_CHUNK_SIZE) return [json];
   const chunks: string[] = [];
   for (let i = 0; i < json.length; i += HISTORY_STORE_CHUNK_SIZE) {
@@ -1737,23 +2745,269 @@ function encodeDraftChunks(draft: QuotationDraft): string[] {
   return chunks;
 }
 
-function decodeDraftChunks(cells: string[]): QuotationDraft | null {
+export class SheetConflictError extends Error {
+  readonly sheetUpdatedAt: string;
+  constructor(message: string, sheetUpdatedAt = '') {
+    super(message);
+    this.name = 'SheetConflictError';
+    this.sheetUpdatedAt = sheetUpdatedAt;
+  }
+}
+
+async function verifySheetRowBeforeOverwrite(
+  spreadsheetId: string,
+  sheetTitle: string,
+  rowNumber: number,
+  expectedId: string,
+  accessToken: string,
+  expectedUpdatedAt?: string
+): Promise<{ actualUpdatedAt: string; isNewerOnSheet: boolean }> {
+  interface RawValues {
+    values?: string[][];
+  }
+  const range = formatSheetRange(sheetTitle, `A${rowNumber}:B${rowNumber}`);
+  const res = await sheetsFetch<RawValues>(
+    `${SHEETS_API_BASE}/${spreadsheetId}/values/${encodeURIComponent(range)}`,
+    accessToken
+  );
+  const row = res.values?.[0];
+  const actualId = (row?.[0] ?? '').trim();
+  const actualUpdatedAt = (row?.[1] ?? '').trim();
+  if (actualId !== expectedId) {
+    throw new Error(
+      'Thứ tự dòng trên Google Sheet vừa thay đổi do có thao tác lưu ở tab/máy khác. Vui lòng làm mới danh sách và bấm lưu lại để tránh ghi đè nhầm dòng.'
+    );
+  }
+  const isNewerOnSheet = Boolean(
+    expectedUpdatedAt &&
+      actualUpdatedAt &&
+      actualUpdatedAt !== expectedUpdatedAt &&
+      actualUpdatedAt > expectedUpdatedAt
+  );
+  return { actualUpdatedAt, isNewerOnSheet };
+}
+
+interface DecodedStorePayload {
+  quoteDraft: QuotationDraft | null;
+  bbgnDraft: BbgnDraft | null;
+  bbgnDrafts: BbgnDraft[];
+  bbgnCompleted: boolean | null;
+  isStandaloneBbgn: boolean;
+  isStandaloneHdn: boolean;
+  hdnDraft: HdnDraft | null;
+  hdnPointer: HdnPointerMeta | null;
+  corrupted?: boolean;
+}
+
+function isValidBbgnDraft(value: unknown): value is BbgnDraft {
+  return Boolean(
+    value &&
+      typeof value === 'object' &&
+      !Array.isArray(value) &&
+      Array.isArray((value as Record<string, unknown>)['items'])
+  );
+}
+
+function isValidHdnDraft(value: unknown): value is HdnDraft {
+  return Boolean(
+    value &&
+      typeof value === 'object' &&
+      !Array.isArray(value) &&
+      Array.isArray((value as Record<string, unknown>)['items'])
+  );
+}
+
+function isValidHdnPointer(value: unknown): value is HdnPointerMeta {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  return typeof obj['primaryRowId'] === 'string' && obj['primaryRowId'].trim().length > 0;
+}
+
+function decodeStoreRowChunks(cells: string[]): DecodedStorePayload {
   const raw = cells.join('');
-  if (!raw) return null;
+  if (!raw) {
+    return {
+      quoteDraft: null,
+      bbgnDraft: null,
+      bbgnDrafts: [],
+      bbgnCompleted: null,
+      isStandaloneBbgn: false,
+      isStandaloneHdn: false,
+      hdnDraft: null,
+      hdnPointer: null,
+    };
+  }
   try {
     const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {
+        quoteDraft: null,
+        bbgnDraft: null,
+        bbgnDrafts: [],
+        bbgnCompleted: null,
+        isStandaloneBbgn: false,
+        isStandaloneHdn: false,
+        hdnDraft: null,
+        hdnPointer: null,
+        corrupted: true,
+      };
+    }
     const obj = parsed as Record<string, unknown>;
-    if (!Array.isArray(obj['items'])) return null;
-    return parsed as QuotationDraft;
+    const rawBbgn = obj['__bbgn'];
+    const singleBbgn = isValidBbgnDraft(rawBbgn) ? rawBbgn : null;
+    const rawList = obj['__bbgns'];
+    const bbgnDrafts: BbgnDraft[] = Array.isArray(rawList)
+      ? rawList.filter((item): item is BbgnDraft => isValidBbgnDraft(item))
+      : singleBbgn
+        ? [singleBbgn]
+        : [];
+    const bbgnDraft = bbgnDrafts[bbgnDrafts.length - 1] ?? singleBbgn;
+    const bbgnCompleted =
+      typeof obj['__bbgnCompleted'] === 'boolean' ? obj['__bbgnCompleted'] : null;
+    const isStandaloneBbgn = Boolean(obj['__standaloneBbgn']);
+    const isStandaloneHdn = Boolean(obj['__standaloneHdn']);
+    const hdnDraft = isValidHdnDraft(obj['__hdn'])
+      ? hydrateHdnDraftFromStorage(obj['__hdn'])
+      : null;
+    const hdnPointer = isValidHdnPointer(obj['__hdnPointer']) ? obj['__hdnPointer'] : null;
+    if (isStandaloneBbgn) {
+      return {
+        quoteDraft: null,
+        bbgnDraft,
+        bbgnDrafts,
+        bbgnCompleted,
+        isStandaloneBbgn: true,
+        isStandaloneHdn: false,
+        hdnDraft,
+        hdnPointer,
+        ...(!bbgnDraft ? { corrupted: true } : {}),
+      };
+    }
+    if (isStandaloneHdn) {
+      return {
+        quoteDraft: null,
+        bbgnDraft: null,
+        bbgnDrafts: [],
+        bbgnCompleted: null,
+        isStandaloneBbgn: false,
+        isStandaloneHdn: true,
+        hdnDraft,
+        hdnPointer: null,
+        ...(!hdnDraft ? { corrupted: true } : {}),
+      };
+    }
+    if (!Array.isArray(obj['items'])) {
+      return {
+        quoteDraft: null,
+        bbgnDraft,
+        bbgnDrafts,
+        bbgnCompleted,
+        isStandaloneBbgn: false,
+        isStandaloneHdn: false,
+        hdnDraft,
+        hdnPointer,
+        corrupted: true,
+      };
+    }
+    const {
+      __bbgn: _ignoreBbgn,
+      __bbgns: _ignoreBbgns,
+      __bbgnCompleted: _ignoreCompleted,
+      __standaloneBbgn: _ignoreFlag,
+      __standaloneHdn: _ignoreHdnFlag,
+      __hdn: _ignoreHdn,
+      __hdnPointer: _ignoreHdnPointer,
+      ...cleanQuote
+    } = obj;
+    return {
+      quoteDraft: cleanQuote as unknown as QuotationDraft,
+      bbgnDraft,
+      bbgnDrafts,
+      bbgnCompleted,
+      isStandaloneBbgn: false,
+      isStandaloneHdn: false,
+      hdnDraft,
+      hdnPointer,
+    };
   } catch {
-    return null;
+    return {
+      quoteDraft: null,
+      bbgnDraft: null,
+      bbgnDrafts: [],
+      bbgnCompleted: null,
+      isStandaloneBbgn: false,
+      isStandaloneHdn: false,
+      hdnDraft: null,
+      hdnPointer: null,
+      corrupted: true,
+    };
   }
+}
+
+function buildCompactStoreIndex(params: {
+  quoteNumber: string;
+  quoteDate: string;
+  customerTaxCode: string;
+  customerName: string;
+  totalAmount: number;
+  bbgn?: {
+    bbgnNumber: string;
+    bbgnDate: string;
+    hideUnitPrice: boolean;
+    itemCount: number;
+    totalAmount: number;
+    updatedAt: string;
+    count?: number;
+    completed?: boolean;
+  };
+  hdn?: {
+    serial: string;
+    invoiceNumber: string;
+    invoiceDate: string;
+    updatedAt: string;
+    primaryRowId?: string;
+  };
+}): string {
+  const base = [
+    params.quoteNumber.replace(/\|/g, ' '),
+    params.quoteDate,
+    params.customerTaxCode.replace(/\|/g, ' '),
+    params.customerName.replace(/\|/g, ' '),
+    String(Math.round(params.totalAmount)),
+  ];
+  if (!params.bbgn && !params.hdn) return base.join('|');
+  const bbgnPart = params.bbgn
+    ? [
+        params.bbgn.bbgnNumber.replace(/\|/g, ' '),
+        params.bbgn.bbgnDate,
+        params.bbgn.hideUnitPrice ? '1' : '0',
+        String(Math.max(0, Math.round(params.bbgn.itemCount))),
+        String(Math.round(params.bbgn.totalAmount)),
+        params.bbgn.updatedAt.replace(/\|/g, ' '),
+        String(Math.max(1, Math.round(params.bbgn.count ?? 1))),
+        params.bbgn.completed === false ? '0' : '1',
+      ]
+    : ['', '', '', '', '', '', '', ''];
+  if (!params.hdn) {
+    return [...base, ...bbgnPart].join('|');
+  }
+  const hdnPart = [
+    '1',
+    params.hdn.serial.replace(/\|/g, ' '),
+    params.hdn.invoiceNumber.replace(/\|/g, ' '),
+    params.hdn.invoiceDate.replace(/\|/g, ' '),
+    params.hdn.updatedAt.replace(/\|/g, ' '),
+  ];
+  if (params.hdn.primaryRowId) {
+    hdnPart.push(params.hdn.primaryRowId.replace(/\|/g, ' '));
+  }
+  return [...base, ...bbgnPart, ...hdnPart].join('|');
 }
 
 export async function fetchArchivedQuoteIndexFromSheet(
   spreadsheetUrlOrId: string,
-  accessToken: string
+  accessToken: string,
+  storeSheetTitle?: string
 ): Promise<{
   metadata: SheetMetadata;
   quotes: ArchivedQuotation[];
@@ -1761,9 +3015,10 @@ export async function fetchArchivedQuoteIndexFromSheet(
   const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken, undefined, {
     skipCache: true,
   });
-  const normTarget = HISTORY_STORE_SHEET_TITLE.toLocaleLowerCase('vi');
+  const effectiveStoreTitle = (storeSheetTitle || '').trim() || HISTORY_STORE_SHEET_TITLE;
+  const normTarget = effectiveStoreTitle.normalize('NFC').toLocaleLowerCase('vi');
   const storeTab = metadata.allTabs.find(
-    (t) => t.title.trim().toLocaleLowerCase('vi') === normTarget
+    (t) => t.title.trim().normalize('NFC').toLocaleLowerCase('vi') === normTarget
   );
   if (!storeTab) {
     return { metadata, quotes: [] };
@@ -1790,11 +3045,44 @@ export async function fetchArchivedQuoteIndexFromSheet(
     if (!id) continue;
 
     const indexParts = indexStr.split('|');
-    const totalFromIndex = Number.parseFloat(indexParts[4] ?? '');
+    const isStandaloneBbgn = id.startsWith('bbgn|');
+    const isStandaloneHdn = id.startsWith('hdn|');
+    const totalRawStr = (indexParts[4] ?? '').trim();
+    const totalFromIndex = Number.parseFloat(totalRawStr);
+    const isIndexMalformed =
+      !indexStr ||
+      indexParts.length < 4 ||
+      (totalRawStr !== '' && !Number.isFinite(totalFromIndex));
+    const bbgnNumberRaw = (indexParts[5] ?? '').trim();
+    const bbgnDateRaw = (indexParts[6] ?? '').trim();
+    const bbgnUpdatedAtRaw = (indexParts[10] ?? '').trim();
+    const bbgnCountStr = (indexParts[11] ?? '').trim();
+    const hasBbgnMeta =
+      isStandaloneBbgn ||
+      Boolean(bbgnNumberRaw) ||
+      Boolean(bbgnDateRaw) ||
+      Boolean(bbgnUpdatedAtRaw) ||
+      Boolean(bbgnCountStr);
+    const bbgnItemCountRaw = Number.parseInt(indexParts[8] ?? '', 10);
+    const bbgnTotalRaw = Number.parseFloat(indexParts[9] ?? '');
+    const bbgnCountRaw = Number.parseInt(bbgnCountStr, 10);
+    const bbgnCompletedRaw = (indexParts[12] ?? '').trim();
+    const bbgnCompleted = bbgnCompletedRaw === '0' ? false : true;
+
+    const hasHdnMeta = isStandaloneHdn || (indexParts[13] ?? '').trim() === '1';
+    const hdnSerialRaw = (indexParts[14] ?? '').trim();
+    const hdnNumberRaw =
+      (indexParts[15] ?? '').trim() || (isStandaloneHdn ? (indexParts[0] ?? '').trim() : '');
+    const hdnDateRaw =
+      (indexParts[16] ?? '').trim() || (isStandaloneHdn ? (indexParts[1] ?? '').trim() : '');
+    const hdnUpdatedAtRaw = (indexParts[17] ?? '').trim();
+    const hdnPrimaryRowIdRaw = (indexParts[18] ?? '').trim();
+
     quotes.push({
       id,
       rowNumber: i + 2,
       sourceSheetUrl: spreadsheetUrlOrId,
+      sourceStoreTab: storeTab.title,
       updatedAt,
       quoteNumber: (indexParts[0] ?? '').trim(),
       quoteDate: (indexParts[1] ?? '').trim(),
@@ -1802,6 +3090,37 @@ export async function fetchArchivedQuoteIndexFromSheet(
       customerName: (indexParts[3] ?? '').trim(),
       itemCount: 0,
       totalAmount: Number.isFinite(totalFromIndex) ? totalFromIndex : 0,
+      recordType: isStandaloneBbgn ? 'bbgn' : isStandaloneHdn ? 'hdn' : 'quote',
+      ...(isIndexMalformed
+        ? { isCorrupted: true, corruptReason: 'Dữ liệu dòng này bị lỗi định dạng' }
+        : {}),
+      ...(hasBbgnMeta
+        ? {
+            hasBbgn: true,
+            bbgnNumber: bbgnNumberRaw || (isStandaloneBbgn ? (indexParts[0] ?? '').trim() : ''),
+            bbgnDate: bbgnDateRaw || (isStandaloneBbgn ? (indexParts[1] ?? '').trim() : ''),
+            bbgnHideUnitPrice: indexParts[7] === '1',
+            bbgnItemCount: Number.isFinite(bbgnItemCountRaw) ? bbgnItemCountRaw : 0,
+            bbgnTotalAmount: Number.isFinite(bbgnTotalRaw)
+              ? bbgnTotalRaw
+              : Number.isFinite(totalFromIndex)
+                ? totalFromIndex
+                : 0,
+            bbgnUpdatedAt: bbgnUpdatedAtRaw || updatedAt,
+            bbgnCount: Number.isFinite(bbgnCountRaw) && bbgnCountRaw > 0 ? bbgnCountRaw : 1,
+            bbgnCompleted,
+          }
+        : {}),
+      ...(hasHdnMeta
+        ? {
+            hasHdn: true,
+            ...(hdnSerialRaw ? { hdnSerial: hdnSerialRaw } : {}),
+            ...(hdnNumberRaw ? { hdnNumber: hdnNumberRaw } : {}),
+            ...(hdnDateRaw ? { hdnDate: hdnDateRaw } : {}),
+            hdnUpdatedAt: hdnUpdatedAtRaw || updatedAt,
+            ...(hdnPrimaryRowIdRaw ? { hdnPrimaryRowId: hdnPrimaryRowIdRaw } : {}),
+          }
+        : {}),
     });
   }
 
@@ -1817,24 +3136,133 @@ export async function fetchArchivedQuoteIndexFromSheet(
 export async function fetchArchivedQuoteDraftFromSheet(
   spreadsheetUrlOrId: string,
   accessToken: string,
-  target: { id: string; rowNumber?: number }
+  target: { id: string; rowNumber?: number },
+  storeSheetTitle?: string
 ): Promise<{
   draft: QuotationDraft;
+  bbgnDraft?: BbgnDraft;
+  bbgnDrafts?: BbgnDraft[];
+  bbgnCompleted?: boolean;
+  hdnDraft?: HdnDraft;
+  hdnPointer?: HdnPointerMeta;
+  isStandaloneBbgn?: boolean;
+  isStandaloneHdn?: boolean;
   rowNumber: number;
+  updatedAt?: string;
 }> {
   const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
-  const normTarget = HISTORY_STORE_SHEET_TITLE.toLocaleLowerCase('vi');
+  const effectiveStoreTitle = (storeSheetTitle || '').trim() || HISTORY_STORE_SHEET_TITLE;
+  const normTarget = effectiveStoreTitle.normalize('NFC').toLocaleLowerCase('vi');
   const storeTab = metadata.allTabs.find(
-    (t) => t.title.trim().toLocaleLowerCase('vi') === normTarget
+    (t) => t.title.trim().normalize('NFC').toLocaleLowerCase('vi') === normTarget
   );
   if (!storeTab) {
-    throw new Error('Không tìm thấy tab lưu trữ đơn hàng (_TitanQuoteStore) trên Google Sheet.');
+    throw new Error(`Không tìm thấy tab lưu trữ đơn hàng (${effectiveStoreTitle}) trên Google Sheet.`);
   }
 
   interface RawValues {
     values?: string[][];
   }
   const maxColLetter = colIndexToLetter(Math.max(3, (storeTab.columnCount ?? 6) - 1));
+
+  const buildResult = (
+    decoded: DecodedStorePayload,
+    rowNumber: number,
+    updatedAt?: string
+  ): {
+    draft: QuotationDraft;
+    bbgnDraft?: BbgnDraft;
+    bbgnDrafts?: BbgnDraft[];
+    bbgnCompleted?: boolean;
+    hdnDraft?: HdnDraft;
+    hdnPointer?: HdnPointerMeta;
+    isStandaloneBbgn?: boolean;
+    isStandaloneHdn?: boolean;
+    rowNumber: number;
+    updatedAt?: string;
+  } => {
+    if (decoded.isStandaloneBbgn && decoded.bbgnDraft) {
+      // Provide a lightweight stub QuotationDraft for type compatibility on standalone BBGN rows
+      const stubDraft: QuotationDraft = {
+        quoteNumber: decoded.bbgnDraft.bbgnNumber,
+        quoteDate: decoded.bbgnDraft.bbgnDate,
+        validDays: 0,
+        vatRate: decoded.bbgnDraft.vatRate,
+        notes: '',
+        customerId: decoded.bbgnDraft.customerId,
+        customerName: decoded.bbgnDraft.customerName,
+        customerTaxCode: decoded.bbgnDraft.customerTaxCode,
+        customerAddress: decoded.bbgnDraft.customerAddress,
+        customerContact: decoded.bbgnDraft.customerContact,
+        customerPhone: decoded.bbgnDraft.customerPhone,
+        customerEmail: decoded.bbgnDraft.customerEmail,
+        deliveryLocation: decoded.bbgnDraft.deliveryLocation,
+        origin: '',
+        paymentMethod: '',
+        paymentTerm: '',
+        items: decoded.bbgnDraft.items,
+      };
+      return {
+        draft: stubDraft,
+        bbgnDraft: decoded.bbgnDraft,
+        bbgnDrafts: decoded.bbgnDrafts,
+        ...(decoded.bbgnCompleted !== null ? { bbgnCompleted: decoded.bbgnCompleted } : {}),
+        ...(decoded.hdnDraft ? { hdnDraft: decoded.hdnDraft } : {}),
+        ...(decoded.hdnPointer ? { hdnPointer: decoded.hdnPointer } : {}),
+        isStandaloneBbgn: true,
+        isStandaloneHdn: false,
+        rowNumber,
+        ...(updatedAt ? { updatedAt } : {}),
+      };
+    }
+    if (decoded.isStandaloneHdn && decoded.hdnDraft) {
+      const stubDraft: QuotationDraft = {
+        quoteNumber: decoded.hdnDraft.invoiceNumber || decoded.hdnDraft.serial,
+        quoteDate: decoded.hdnDraft.invoiceDate,
+        validDays: 0,
+        vatRate: decoded.hdnDraft.vatRate,
+        notes: '',
+        customerId: decoded.hdnDraft.customerId,
+        customerName: decoded.hdnDraft.customerName,
+        customerTaxCode: decoded.hdnDraft.customerTaxCode,
+        customerAddress: decoded.hdnDraft.customerAddress,
+        customerContact: decoded.hdnDraft.buyerName,
+        customerPhone: decoded.hdnDraft.customerPhone ?? '',
+        customerEmail: decoded.hdnDraft.customerEmail ?? '',
+        deliveryLocation: '',
+        origin: '',
+        paymentMethod: decoded.hdnDraft.paymentMethod,
+        paymentTerm: '',
+        items: decoded.hdnDraft.items,
+      };
+      return {
+        draft: stubDraft,
+        hdnDraft: decoded.hdnDraft,
+        isStandaloneBbgn: false,
+        isStandaloneHdn: true,
+        rowNumber,
+        ...(updatedAt ? { updatedAt } : {}),
+      };
+    }
+    if (decoded.corrupted) {
+      throw new Error('Dữ liệu dòng này bị lỗi định dạng.');
+    }
+    if (!decoded.quoteDraft) {
+      throw new Error('Dữ liệu chi tiết báo giá trên Google Sheet bị lỗi hoặc trống.');
+    }
+    return {
+      draft: decoded.quoteDraft,
+      ...(decoded.bbgnDraft ? { bbgnDraft: decoded.bbgnDraft } : {}),
+      ...(decoded.bbgnDrafts.length > 0 ? { bbgnDrafts: decoded.bbgnDrafts } : {}),
+      ...(decoded.bbgnCompleted !== null ? { bbgnCompleted: decoded.bbgnCompleted } : {}),
+      ...(decoded.hdnDraft ? { hdnDraft: decoded.hdnDraft } : {}),
+      ...(decoded.hdnPointer ? { hdnPointer: decoded.hdnPointer } : {}),
+      isStandaloneBbgn: false,
+      isStandaloneHdn: false,
+      rowNumber,
+      ...(updatedAt ? { updatedAt } : {}),
+    };
+  };
 
   // Fast path: read the single expected row directly and verify column A matches id
   if (target.rowNumber && target.rowNumber >= 2) {
@@ -1848,11 +3276,8 @@ export async function fetchArchivedQuoteDraftFromSheet(
     );
     const row = rowRes.values?.[0];
     if (row && (row[0] ?? '').trim() === target.id) {
-      const draft = decodeDraftChunks(row.slice(3));
-      if (!draft) {
-        throw new Error('Dữ liệu chi tiết báo giá trên Google Sheet bị lỗi hoặc trống.');
-      }
-      return { draft, rowNumber: target.rowNumber };
+      const updatedAt = (row[1] ?? '').trim();
+      return buildResult(decodeStoreRowChunks(row.slice(3)), target.rowNumber, updatedAt);
     }
   }
 
@@ -1871,43 +3296,50 @@ export async function fetchArchivedQuoteDraftFromSheet(
     }
   }
   if (foundRow < 2) {
-    throw new Error('Không tìm thấy đơn báo giá này trên Google Sheet (có thể đã bị xóa).');
+    throw new Error('Không tìm thấy đơn hàng này trên Google Sheet (có thể đã bị xóa).');
   }
 
-  const payloadRange = formatSheetRange(storeTab.title, `D${foundRow}:${maxColLetter}${foundRow}`);
+  const payloadRange = formatSheetRange(storeTab.title, `B${foundRow}:${maxColLetter}${foundRow}`);
   const payloadRes = await sheetsFetch<RawValues>(
     `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(payloadRange)}`,
     accessToken
   );
   const payloadRow = payloadRes.values?.[0] ?? [];
-  const draft = decodeDraftChunks(payloadRow);
-  if (!draft) {
-    throw new Error('Dữ liệu chi tiết báo giá trên Google Sheet bị lỗi hoặc trống.');
-  }
-  return { draft, rowNumber: foundRow };
+  const updatedAt = (payloadRow[0] ?? '').trim();
+  return buildResult(decodeStoreRowChunks(payloadRow.slice(2)), foundRow, updatedAt);
 }
 
 export async function upsertArchivedQuoteToSheet(
   spreadsheetUrlOrId: string,
   accessToken: string,
-  quote: ArchivedQuotation
+  quote: ArchivedQuotation,
+  options?: {
+    replaceStandaloneRowId?: string;
+    expectedUpdatedAt?: string;
+    allowOverwriteNewer?: boolean;
+    rejectIfRowExists?: boolean;
+    storeSheetTitle?: string;
+  }
 ): Promise<{
   metadata: SheetMetadata;
   rowNumber: number;
   mode: 'created' | 'updated' | 'unchanged';
+  linkedBbgnDrafts?: BbgnDraft[];
+  linkedBbgnCompleted?: boolean;
 }> {
   if (!quote.draft) {
     throw new Error('Chưa có dữ liệu chi tiết báo giá để lưu lên Google Sheet.');
   }
   const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
   const allTabs = [...metadata.allTabs];
-  const chunks = encodeDraftChunks(quote.draft);
-  const neededCols = 3 + chunks.length;
+  const initialChunks = encodePayloadChunks(quote.draft);
+  const neededCols = 3 + initialChunks.length;
+  const effectiveStoreTitle = (options?.storeSheetTitle || '').trim() || HISTORY_STORE_SHEET_TITLE;
 
   const tab = await ensureSheetTabExists(
     metadata.spreadsheetId,
     accessToken,
-    HISTORY_STORE_SHEET_TITLE,
+    effectiveStoreTitle,
     allTabs,
     2,
     Math.max(4, neededCols)
@@ -1927,42 +3359,34 @@ export async function upsertArchivedQuoteToSheet(
     );
   }
 
-  const compactIndex = [
-    quote.quoteNumber.replace(/\|/g, ' '),
-    quote.quoteDate,
-    quote.customerTaxCode.replace(/\|/g, ' '),
-    quote.customerName.replace(/\|/g, ' '),
-    String(Math.round(quote.totalAmount)),
-  ].join('|');
+  let compactIndex = buildCompactStoreIndex({
+    quoteNumber: quote.quoteNumber,
+    quoteDate: quote.quoteDate,
+    customerTaxCode: quote.customerTaxCode,
+    customerName: quote.customerName,
+    totalAmount: quote.totalAmount,
+  });
+  let chunks = initialChunks;
 
-  const rowValues = [quote.id, quote.updatedAt, compactIndex, ...chunks];
-  const writeLastCol = colIndexToLetter(rowValues.length - 1);
-
-  if (tab.columnCount < rowValues.length) {
-    await resizeSheetGrid(
-      metadata.spreadsheetId,
-      tab.sheetId,
-      Math.max(tab.rowCount, 2),
-      rowValues.length,
-      accessToken
-    );
-  }
-
-  // Fast ID-only scan (single column A) to upsert if quote already exists
+  // Fast lightweight scan (columns A–C only) to upsert if quote exists or find sorted insert position
   interface RawValues {
     values?: string[][];
   }
   let existingRowNumber: number | null = null;
+  let existingIndexParts: string[] = [];
+  let existingCellCount = 0;
   let dataRowCount = 1;
+  const existingRowDateKeys: string[] = [];
+  let existingRowExpectedId = quote.id;
   if (!tab.created) {
-    const idRange = formatSheetRange(tab.title, 'A:A');
-    const idRes = await sheetsFetch<RawValues>(
-      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(idRange)}`,
+    const indexRange = formatSheetRange(tab.title, 'A:C');
+    const indexRes = await sheetsFetch<RawValues>(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(indexRange)}`,
       accessToken
     );
-    const idRows = idRes.values ?? [];
-    dataRowCount = Math.max(1, idRows.length);
-    if (idRows.length === 0) {
+    const indexRows = indexRes.values ?? [];
+    dataRowCount = Math.max(1, indexRows.length);
+    if (indexRows.length === 0) {
       await sheetsFetch(
         `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
           formatSheetRange(tab.title, 'A1:D1')
@@ -1974,17 +3398,38 @@ export async function upsertArchivedQuoteToSheet(
         }
       );
     } else {
-      for (let i = 1; i < idRows.length; i++) {
-        if ((idRows[i]?.[0] ?? '').trim() === quote.id) {
+      for (let i = 1; i < indexRows.length; i++) {
+        const row = indexRows[i];
+        const rowId = (row?.[0] ?? '').trim();
+        const rowIndexParts = (row?.[2] ?? '').split('|');
+        existingRowDateKeys.push(normalizeDateKeyForCompare(rowIndexParts[1] ?? ''));
+        if (rowId === quote.id) {
           existingRowNumber = i + 1;
-          break;
+          existingIndexParts = rowIndexParts;
+          existingRowExpectedId = quote.id;
+        }
+      }
+      if (existingRowNumber === null && options?.replaceStandaloneRowId) {
+        const targetBbgnId = options.replaceStandaloneRowId.trim();
+        for (let i = 1; i < indexRows.length; i++) {
+          const row = indexRows[i];
+          const rowId = (row?.[0] ?? '').trim();
+          if (rowId === targetBbgnId) {
+            existingRowNumber = i + 1;
+            existingIndexParts = (row?.[2] ?? '').split('|');
+            existingRowExpectedId = targetBbgnId;
+            break;
+          }
         }
       }
     }
   }
 
+  let linkedBbgnDraftsResult: BbgnDraft[] | undefined;
+  let linkedBbgnCompletedResult: boolean | undefined;
+
   if (existingRowNumber !== null) {
-    const readLastCol = colIndexToLetter(Math.max(tab.columnCount - 1, rowValues.length - 1));
+    const readLastCol = colIndexToLetter(Math.max(tab.columnCount - 1, 3 + chunks.length - 1));
     const checkRange = formatSheetRange(
       tab.title,
       `C${existingRowNumber}:${readLastCol}${existingRowNumber}`
@@ -1995,6 +3440,130 @@ export async function upsertArchivedQuoteToSheet(
         accessToken
       );
       const existingPayload = existingRowRes.values?.[0] ?? [];
+      existingCellCount = 2 + existingPayload.length;
+      // Preserve any existing BBGN batches AND linked HĐN saved inside this quotation row!
+      const decodedExisting = decodeStoreRowChunks(existingPayload.slice(1));
+      const existingHdn = decodedExisting.hdnDraft;
+      const existingHdnPointer = decodedExisting.hdnPointer;
+      const existingHdnPrimaryRowId = (
+        existingIndexParts[18] ||
+        existingHdnPointer?.primaryRowId ||
+        ''
+      ).trim();
+      const existingHdnMeta =
+        existingHdn || existingHdnPointer || existingIndexParts[13] === '1'
+          ? {
+              serial: (
+                existingIndexParts[14] ||
+                existingHdn?.serial ||
+                existingHdnPointer?.serial ||
+                '1C26TYY'
+              ).trim(),
+              invoiceNumber: (
+                existingIndexParts[15] ||
+                existingHdn?.invoiceNumber ||
+                existingHdnPointer?.invoiceNumber ||
+                ''
+              ).trim(),
+              invoiceDate: (
+                existingIndexParts[16] ||
+                existingHdn?.invoiceDate ||
+                existingHdnPointer?.invoiceDate ||
+                ''
+              ).trim(),
+              updatedAt: (
+                existingIndexParts[17] ||
+                existingHdnPointer?.updatedAt ||
+                quote.updatedAt
+              ).trim(),
+              ...(existingHdnPrimaryRowId ? { primaryRowId: existingHdnPrimaryRowId } : {}),
+            }
+          : undefined;
+      if (
+        decodedExisting.bbgnDraft ||
+        decodedExisting.bbgnDrafts.length > 0 ||
+        existingHdn ||
+        existingHdnPointer
+      ) {
+        const rawDrafts: BbgnDraft[] =
+          decodedExisting.bbgnDrafts.length > 0
+            ? decodedExisting.bbgnDrafts
+            : decodedExisting.bbgnDraft
+              ? [decodedExisting.bbgnDraft]
+              : [];
+        const quoteKeyForLink = `${quote.quoteDate}||${quote.quoteNumber.trim().toLocaleUpperCase('vi')}`;
+        const updatedDrafts: BbgnDraft[] = rawDrafts.map((b, idx) => ({
+          ...b,
+          bbgnBatchId: b.bbgnBatchId || `batch-${Date.now()}-${idx + 1}`,
+          deliveryBatchNumber: b.deliveryBatchNumber ?? idx + 1,
+          sourceArchivedId: quote.id,
+          sourceQuoteKey: quoteKeyForLink,
+          sourceQuoteNumber: quote.quoteNumber.trim(),
+          sourceRowNumber: existingRowNumber!,
+          sourceSheetUrl: spreadsheetUrlOrId,
+        }));
+        const latestExisting = updatedDrafts[updatedDrafts.length - 1];
+        const existingCompleted =
+          decodedExisting.bbgnCompleted !== null
+            ? decodedExisting.bbgnCompleted
+            : existingIndexParts[12] === '0'
+              ? false
+              : true;
+        if (updatedDrafts.length > 0) {
+          linkedBbgnDraftsResult = updatedDrafts;
+          linkedBbgnCompletedResult = existingCompleted;
+        }
+
+        const preservedPayload = {
+          ...quote.draft,
+          ...(latestExisting
+            ? {
+                __bbgn: latestExisting,
+                __bbgns: updatedDrafts,
+                __bbgnCompleted: existingCompleted,
+              }
+            : {}),
+          ...(existingHdn ? { __hdn: existingHdn } : {}),
+          ...(existingHdnPointer ? { __hdnPointer: existingHdnPointer } : {}),
+        };
+        chunks = encodePayloadChunks(preservedPayload);
+        const bbgnMeta = latestExisting
+          ? existingIndexParts.length > 5 && (existingIndexParts[5] || existingIndexParts[6] || existingIndexParts[10] || existingIndexParts[11])
+            ? {
+                bbgnNumber: (existingIndexParts[5] ?? latestExisting.bbgnNumber).trim(),
+                bbgnDate: (existingIndexParts[6] ?? latestExisting.bbgnDate).trim(),
+                hideUnitPrice: existingIndexParts[7] === '1',
+                itemCount:
+                  Number.parseInt(existingIndexParts[8] ?? '', 10) || latestExisting.items.length,
+                totalAmount: Number.parseFloat(existingIndexParts[9] ?? '') || 0,
+                updatedAt: (existingIndexParts[10] ?? quote.updatedAt).trim(),
+                count:
+                  Number.parseInt(existingIndexParts[11] ?? '', 10) ||
+                  Math.max(1, updatedDrafts.length),
+                completed: existingCompleted,
+              }
+            : {
+                bbgnNumber: latestExisting.bbgnNumber,
+                bbgnDate: latestExisting.bbgnDate,
+                hideUnitPrice: latestExisting.hideUnitPrice,
+                itemCount: latestExisting.items.length,
+                totalAmount: 0,
+                updatedAt: quote.updatedAt,
+                count: Math.max(1, updatedDrafts.length),
+                completed: existingCompleted,
+              }
+          : undefined;
+        compactIndex = buildCompactStoreIndex({
+          quoteNumber: quote.quoteNumber,
+          quoteDate: quote.quoteDate,
+          customerTaxCode: quote.customerTaxCode,
+          customerName: quote.customerName,
+          totalAmount: quote.totalAmount,
+          ...(bbgnMeta ? { bbgn: bbgnMeta } : {}),
+          ...(existingHdnMeta ? { hdn: existingHdnMeta } : {}),
+        });
+      }
+
       const incomingPayload = [compactIndex, ...chunks];
       const maxLen = Math.max(existingPayload.length, incomingPayload.length);
       let isSame = true;
@@ -2004,15 +3573,70 @@ export async function upsertArchivedQuoteToSheet(
           break;
         }
       }
-      if (isSame) {
+      if (isSame && !options?.replaceStandaloneRowId) {
         return {
           metadata: { ...metadata, allTabs },
           rowNumber: existingRowNumber,
           mode: 'unchanged',
+          ...(linkedBbgnDraftsResult ? { linkedBbgnDrafts: linkedBbgnDraftsResult } : {}),
+          ...(linkedBbgnCompletedResult !== undefined
+            ? { linkedBbgnCompleted: linkedBbgnCompletedResult }
+            : {}),
         };
       }
     } catch {
       // Fallback to writing if read-back check fails
+    }
+
+    const baseRowValues = [quote.id, quote.updatedAt, compactIndex, ...chunks];
+    const rowValues =
+      existingCellCount > baseRowValues.length
+        ? [...baseRowValues, ...Array<string>(existingCellCount - baseRowValues.length).fill('')]
+        : baseRowValues;
+    const writeLastCol = colIndexToLetter(rowValues.length - 1);
+    if (tab.columnCount < baseRowValues.length) {
+      await resizeSheetGrid(
+        metadata.spreadsheetId,
+        tab.sheetId,
+        Math.max(tab.rowCount, existingRowNumber),
+        baseRowValues.length,
+        accessToken
+      );
+    }
+
+    const rowCheck = await verifySheetRowBeforeOverwrite(
+      metadata.spreadsheetId,
+      tab.title,
+      existingRowNumber,
+      existingRowExpectedId,
+      accessToken,
+      options?.expectedUpdatedAt
+    );
+    if (
+      options?.rejectIfRowExists &&
+      !options?.allowOverwriteNewer &&
+      existingRowExpectedId === quote.id
+    ) {
+      throw new SheetConflictError(
+        `Số báo giá này đã tồn tại trên Google Sheet (được lưu lúc ${
+          rowCheck.actualUpdatedAt
+            ? new Date(rowCheck.actualUpdatedAt).toLocaleString('vi-VN')
+            : 'trước đó'
+        } từ máy hoặc tab khác). Vui lòng tải lại hoặc đổi sang số báo giá khác để tránh ghi đè mất dữ liệu.`,
+        rowCheck.actualUpdatedAt
+      );
+    }
+    if (
+      rowCheck.isNewerOnSheet &&
+      !options?.allowOverwriteNewer &&
+      existingRowExpectedId === quote.id
+    ) {
+      throw new SheetConflictError(
+        `Đơn này trên Google Sheet vừa được cập nhật mới hơn lúc ${new Date(
+          rowCheck.actualUpdatedAt
+        ).toLocaleString('vi-VN')} ở một tab hoặc thiết bị khác.`,
+        rowCheck.actualUpdatedAt
+      );
     }
 
     const putRange = formatSheetRange(
@@ -2029,21 +3653,74 @@ export async function upsertArchivedQuoteToSheet(
         body: JSON.stringify({ values: [rowValues] }),
       }
     );
-    return { metadata: { ...metadata, allTabs }, rowNumber: existingRowNumber, mode: 'updated' };
+    return {
+      metadata: { ...metadata, allTabs },
+      rowNumber: existingRowNumber,
+      mode: 'updated',
+      ...(linkedBbgnDraftsResult ? { linkedBbgnDrafts: linkedBbgnDraftsResult } : {}),
+      ...(linkedBbgnCompletedResult !== undefined
+        ? { linkedBbgnCompleted: linkedBbgnCompletedResult }
+        : {}),
+    };
   }
 
-  const nextRowNumber = dataRowCount + 1;
-  if (nextRowNumber > tab.rowCount) {
+  const rowValues = [quote.id, quote.updatedAt, compactIndex, ...chunks];
+  const writeLastCol = colIndexToLetter(rowValues.length - 1);
+  if (tab.columnCount < rowValues.length) {
     await resizeSheetGrid(
       metadata.spreadsheetId,
       tab.sheetId,
-      nextRowNumber,
+      Math.max(tab.rowCount, 2),
+      rowValues.length,
+      accessToken
+    );
+  }
+
+  const targetDateKey = normalizeDateKeyForCompare(quote.quoteDate);
+  let insertRowNumber = dataRowCount + 1;
+  if (targetDateKey) {
+    for (let i = 0; i < existingRowDateKeys.length; i++) {
+      const existingDateKey = existingRowDateKeys[i] ?? '';
+      if (existingDateKey && existingDateKey > targetDateKey) {
+        insertRowNumber = i + 2;
+        break;
+      }
+    }
+  }
+
+  if (insertRowNumber <= dataRowCount) {
+    await sheetsFetch(`${SHEETS_API_BASE}/${metadata.spreadsheetId}:batchUpdate`, accessToken, {
+      method: 'POST',
+      body: JSON.stringify({
+        requests: [
+          {
+            insertDimension: {
+              range: {
+                sheetId: tab.sheetId,
+                dimension: 'ROWS',
+                startIndex: insertRowNumber - 1,
+                endIndex: insertRowNumber,
+              },
+              inheritFromBefore: insertRowNumber > 2,
+            },
+          },
+        ],
+      }),
+    });
+  } else if (insertRowNumber > tab.rowCount) {
+    await resizeSheetGrid(
+      metadata.spreadsheetId,
+      tab.sheetId,
+      insertRowNumber,
       Math.max(tab.columnCount, rowValues.length),
       accessToken
     );
   }
 
-  const putRange = formatSheetRange(tab.title, `A${nextRowNumber}:${writeLastCol}${nextRowNumber}`);
+  const putRange = formatSheetRange(
+    tab.title,
+    `A${insertRowNumber}:${writeLastCol}${insertRowNumber}`
+  );
   await sheetsFetch(
     `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
       putRange
@@ -2054,7 +3731,1063 @@ export async function upsertArchivedQuoteToSheet(
       body: JSON.stringify({ values: [rowValues] }),
     }
   );
-  return { metadata: { ...metadata, allTabs }, rowNumber: nextRowNumber, mode: 'created' };
+  return { metadata: { ...metadata, allTabs }, rowNumber: insertRowNumber, mode: 'created' };
+}
+
+export async function upsertBbgnToStoreSheet(params: {
+  spreadsheetUrlOrId: string;
+  accessToken: string;
+  bbgnRecord: ArchivedBbgn;
+  targetQuote?: { id: string; rowNumber?: number };
+  completedOverride?: boolean;
+  expectedUpdatedAt?: string;
+  allowOverwriteNewer?: boolean;
+  rejectIfRowExists?: boolean;
+  storeSheetTitle?: string;
+}): Promise<{
+  metadata: SheetMetadata;
+  rowNumber: number;
+  id: string;
+  mode: 'updated_quote_row' | 'updated_standalone' | 'created_standalone';
+  bbgnDrafts: BbgnDraft[];
+  bbgnCount: number;
+  bbgnCompleted: boolean;
+  savedBatch: BbgnDraft;
+}> {
+  const {
+    spreadsheetUrlOrId,
+    accessToken,
+    bbgnRecord,
+    targetQuote,
+    completedOverride,
+    expectedUpdatedAt,
+    allowOverwriteNewer,
+    rejectIfRowExists,
+    storeSheetTitle,
+  } = params;
+  if (!bbgnRecord.draft) {
+    throw new Error('Chưa có dữ liệu chi tiết BBGN để lưu lên Google Sheet.');
+  }
+
+  const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
+  const allTabs = [...metadata.allTabs];
+  const effectiveStoreTitle = (storeSheetTitle || '').trim() || HISTORY_STORE_SHEET_TITLE;
+  const tab = await ensureSheetTabExists(
+    metadata.spreadsheetId,
+    accessToken,
+    effectiveStoreTitle,
+    allTabs,
+    2,
+    4
+  );
+
+  if (tab.created) {
+    await sheetsFetch(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+        formatSheetRange(tab.title, 'A1:D1')
+      )}?valueInputOption=RAW`,
+      accessToken,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ values: [HISTORY_STORE_HEADERS] }),
+      }
+    );
+  }
+
+  interface RawValues {
+    values?: string[][];
+  }
+  const bbgnMeta = {
+    bbgnNumber: bbgnRecord.bbgnNumber.trim(),
+    bbgnDate: bbgnRecord.bbgnDate,
+    hideUnitPrice: bbgnRecord.hideUnitPrice,
+    itemCount: bbgnRecord.itemCount,
+    totalAmount: bbgnRecord.totalAmount,
+    updatedAt: bbgnRecord.updatedAt,
+  };
+
+  // 1) Fast path: attach/update BBGN in the EXACT same row as the source quotation (primary OR secondary link!)
+  const sourceQuoteNumNorm = (bbgnRecord.sourceQuoteNumber || '').trim().toLocaleUpperCase('vi');
+  const sourceQuoteDate = (bbgnRecord.sourceQuoteKey || '').includes('||')
+    ? (bbgnRecord.sourceQuoteKey || '').split('||')[0]!.trim()
+    : '';
+  if ((targetQuote?.id || sourceQuoteNumNorm) && !tab.created) {
+    const readLastCol = colIndexToLetter(Math.max(3, (tab.columnCount ?? 6) - 1));
+    let matchedRowNumber: number | null = null;
+    let matchedRowValues: string[] | null = null;
+    let matchedQuoteId: string | null = null;
+
+    if (targetQuote?.id && targetQuote.rowNumber && targetQuote.rowNumber >= 2) {
+      const rowRange = formatSheetRange(
+        tab.title,
+        `A${targetQuote.rowNumber}:${readLastCol}${targetQuote.rowNumber}`
+      );
+      const rowRes = await sheetsFetch<RawValues>(
+        `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(rowRange)}`,
+        accessToken
+      );
+      const row = rowRes.values?.[0];
+      if (row && (row[0] ?? '').trim() === targetQuote.id) {
+        matchedRowNumber = targetQuote.rowNumber;
+        matchedRowValues = row;
+        matchedQuoteId = targetQuote.id;
+      }
+    }
+
+    if (matchedRowNumber === null) {
+      // Fallback: scan columns A–C to locate shifted quote row by ID or by sourceQuoteNumber (+ date)
+      const indexRange = formatSheetRange(tab.title, 'A:C');
+      const indexRes = await sheetsFetch<RawValues>(
+        `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(indexRange)}`,
+        accessToken
+      );
+      const indexRows = indexRes.values ?? [];
+      let fallbackCodeRow: number | null = null;
+      let fallbackCodeId: string | null = null;
+      for (let i = 1; i < indexRows.length; i++) {
+        const rowId = (indexRows[i]?.[0] ?? '').trim();
+        if (!rowId || rowId.startsWith('bbgn|')) continue;
+        if (targetQuote?.id && rowId === targetQuote.id) {
+          matchedRowNumber = i + 1;
+          matchedQuoteId = rowId;
+          break;
+        }
+        if (sourceQuoteNumNorm && fallbackCodeRow === null) {
+          const parts = (indexRows[i]?.[2] ?? '').split('|');
+          const rowQuoteNum = (parts[0] ?? '').trim().toLocaleUpperCase('vi');
+          const rowQuoteDate = (parts[1] ?? '').trim();
+          if (rowQuoteNum === sourceQuoteNumNorm) {
+            if (!sourceQuoteDate || !rowQuoteDate || rowQuoteDate === sourceQuoteDate) {
+              fallbackCodeRow = i + 1;
+              fallbackCodeId = rowId;
+            }
+          }
+        }
+      }
+      if (matchedRowNumber === null && fallbackCodeRow !== null && fallbackCodeId) {
+        matchedRowNumber = fallbackCodeRow;
+        matchedQuoteId = fallbackCodeId;
+      }
+      if (matchedRowNumber !== null) {
+        const rowRange = formatSheetRange(
+          tab.title,
+          `A${matchedRowNumber}:${readLastCol}${matchedRowNumber}`
+        );
+        const rowRes = await sheetsFetch<RawValues>(
+          `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(rowRange)}`,
+          accessToken
+        );
+        matchedRowValues = rowRes.values?.[0] ?? null;
+      }
+    }
+
+    if (matchedRowNumber !== null && matchedRowValues && matchedQuoteId) {
+      const indexParts = (matchedRowValues[2] ?? '').split('|');
+      const decoded = decodeStoreRowChunks(matchedRowValues.slice(3));
+      const existingBatches = decoded.bbgnDrafts.map((b, idx) => ({
+        ...b,
+        bbgnBatchId: b.bbgnBatchId || `legacy-${matchedQuoteId}-${idx + 1}`,
+        deliveryBatchNumber: b.deliveryBatchNumber ?? idx + 1,
+      }));
+      const incomingBatchId =
+        bbgnRecord.draft.bbgnBatchId?.trim() ||
+        `batch-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const existingIdx = existingBatches.findIndex((b) => b.bbgnBatchId === incomingBatchId);
+      const isEditingOlderBatch = existingIdx >= 0 && existingIdx < existingBatches.length - 1;
+      const existingCompleted =
+        decoded.bbgnCompleted !== null
+          ? decoded.bbgnCompleted
+          : indexParts[12] === '0'
+            ? false
+            : existingBatches.length > 0;
+      const resolvedCompleted =
+        completedOverride !== undefined
+          ? completedOverride
+          : isEditingOlderBatch
+            ? existingCompleted
+            : Boolean(bbgnRecord.draft.isDeliveryComplete);
+      const savedBatch: BbgnDraft = {
+        ...bbgnRecord.draft,
+        bbgnBatchId: incomingBatchId,
+        deliveryBatchNumber:
+          existingIdx >= 0
+            ? existingBatches[existingIdx]?.deliveryBatchNumber ?? existingIdx + 1
+            : existingBatches.length + 1,
+        isDeliveryComplete:
+          completedOverride !== undefined
+            ? completedOverride
+            : isEditingOlderBatch
+              ? Boolean(existingBatches[existingIdx]?.isDeliveryComplete)
+              : Boolean(bbgnRecord.draft.isDeliveryComplete),
+      };
+      const nextBatches =
+        existingIdx >= 0
+          ? existingBatches.map((b, idx) => (idx === existingIdx ? savedBatch : b))
+          : [...existingBatches, savedBatch];
+      const latestBatch = nextBatches[nextBatches.length - 1] ?? savedBatch;
+      const latestTotal = latestBatch.items.reduce(
+        (sum, it) => sum + computeLineAmounts(it, latestBatch.vatRate).lineTotal,
+        0
+      );
+      const nextMeta = isEditingOlderBatch
+        ? {
+            bbgnNumber: (indexParts[5] ?? latestBatch.bbgnNumber).trim(),
+            bbgnDate: (indexParts[6] ?? latestBatch.bbgnDate).trim(),
+            hideUnitPrice: latestBatch.hideUnitPrice,
+            itemCount: latestBatch.items.length,
+            totalAmount: latestTotal,
+            updatedAt: bbgnRecord.updatedAt,
+            count: nextBatches.length,
+            completed: resolvedCompleted,
+          }
+        : {
+            ...bbgnMeta,
+            count: nextBatches.length,
+            completed: resolvedCompleted,
+          };
+      const existingHdn = decoded.hdnDraft;
+      const existingHdnPointer = decoded.hdnPointer;
+      const existingHdnPrimaryRowId = (
+        indexParts[18] ||
+        existingHdnPointer?.primaryRowId ||
+        ''
+      ).trim();
+      const existingHdnMeta =
+        existingHdn || existingHdnPointer || indexParts[13] === '1'
+          ? {
+              serial: (
+                indexParts[14] ||
+                existingHdn?.serial ||
+                existingHdnPointer?.serial ||
+                '1C26TYY'
+              ).trim(),
+              invoiceNumber: (
+                indexParts[15] ||
+                existingHdn?.invoiceNumber ||
+                existingHdnPointer?.invoiceNumber ||
+                ''
+              ).trim(),
+              invoiceDate: (
+                indexParts[16] ||
+                existingHdn?.invoiceDate ||
+                existingHdnPointer?.invoiceDate ||
+                ''
+              ).trim(),
+              updatedAt: (
+                indexParts[17] ||
+                existingHdnPointer?.updatedAt ||
+                bbgnRecord.updatedAt
+              ).trim(),
+              ...(existingHdnPrimaryRowId ? { primaryRowId: existingHdnPrimaryRowId } : {}),
+            }
+          : undefined;
+      const mergedPayload = decoded.isStandaloneBbgn
+        ? {
+            items: savedBatch.items,
+            __bbgn: savedBatch,
+            __bbgns: [savedBatch],
+            __bbgnCompleted: resolvedCompleted,
+            __standaloneBbgn: true,
+            ...(existingHdn ? { __hdn: existingHdn } : {}),
+            ...(existingHdnPointer ? { __hdnPointer: existingHdnPointer } : {}),
+          }
+        : decoded.quoteDraft
+          ? {
+              ...decoded.quoteDraft,
+              __bbgn: latestBatch,
+              __bbgns: nextBatches,
+              __bbgnCompleted: resolvedCompleted,
+              ...(existingHdn ? { __hdn: existingHdn } : {}),
+              ...(existingHdnPointer ? { __hdnPointer: existingHdnPointer } : {}),
+            }
+          : {
+              items: latestBatch.items,
+              __bbgn: latestBatch,
+              __bbgns: nextBatches,
+              __bbgnCompleted: resolvedCompleted,
+              __standaloneBbgn: true,
+              ...(existingHdn ? { __hdn: existingHdn } : {}),
+              ...(existingHdnPointer ? { __hdnPointer: existingHdnPointer } : {}),
+            };
+      const chunks = encodePayloadChunks(mergedPayload);
+      const compactIndex = buildCompactStoreIndex({
+        quoteNumber: (indexParts[0] ?? bbgnRecord.sourceQuoteNumber ?? '').trim(),
+        quoteDate: (indexParts[1] ?? bbgnRecord.bbgnDate).trim(),
+        customerTaxCode: (indexParts[2] ?? bbgnRecord.customerTaxCode).trim(),
+        customerName: (indexParts[3] ?? bbgnRecord.customerName).trim(),
+        totalAmount: Number.parseFloat(indexParts[4] ?? '') || 0,
+        bbgn: nextMeta,
+        ...(existingHdnMeta ? { hdn: existingHdnMeta } : {}),
+      });
+      const baseRowValues = [matchedQuoteId, bbgnRecord.updatedAt, compactIndex, ...chunks];
+      const rowValues =
+        matchedRowValues.length > baseRowValues.length
+          ? [
+              ...baseRowValues,
+              ...Array<string>(matchedRowValues.length - baseRowValues.length).fill(''),
+            ]
+          : baseRowValues;
+      const writeLastCol = colIndexToLetter(rowValues.length - 1);
+      if (tab.columnCount < baseRowValues.length) {
+        await resizeSheetGrid(
+          metadata.spreadsheetId,
+          tab.sheetId,
+          Math.max(tab.rowCount, matchedRowNumber),
+          baseRowValues.length,
+          accessToken
+        );
+      }
+      const checkQuote = await verifySheetRowBeforeOverwrite(
+        metadata.spreadsheetId,
+        tab.title,
+        matchedRowNumber,
+        matchedQuoteId,
+        accessToken,
+        expectedUpdatedAt
+      );
+      if (checkQuote.isNewerOnSheet && !allowOverwriteNewer) {
+        throw new SheetConflictError(
+          `Dòng báo giá/BBGN này vừa được cập nhật mới hơn trên Google Sheet (${checkQuote.actualUpdatedAt}) từ một tab hoặc thiết bị khác.`,
+          checkQuote.actualUpdatedAt
+        );
+      }
+      const putRange = formatSheetRange(
+        tab.title,
+        `A${matchedRowNumber}:${writeLastCol}${matchedRowNumber}`
+      );
+      await sheetsFetch(
+        `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+          putRange
+        )}?valueInputOption=RAW`,
+        accessToken,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ values: [rowValues] }),
+        }
+      );
+      return {
+        metadata: { ...metadata, allTabs },
+        rowNumber: matchedRowNumber,
+        id: matchedQuoteId,
+        mode: 'updated_quote_row',
+        bbgnDrafts: nextBatches,
+        bbgnCount: nextBatches.length,
+        bbgnCompleted: resolvedCompleted,
+        savedBatch,
+      };
+    }
+  }
+
+  // 2) Standalone BBGN row (or fallback when source quote was not in primary store sheet)
+  const standaloneId =
+    bbgnRecord.sourceArchivedId && bbgnRecord.sourceArchivedId.startsWith('bbgn|')
+      ? bbgnRecord.sourceArchivedId
+      : buildStandaloneBbgnId(bbgnRecord.bbgnNumber, bbgnRecord.bbgnDate);
+  const standaloneResolvedCompleted =
+    completedOverride !== undefined
+      ? completedOverride
+      : (bbgnRecord.draft.isDeliveryComplete ?? true);
+  const standaloneBatch: BbgnDraft = {
+    ...bbgnRecord.draft,
+    bbgnBatchId:
+      bbgnRecord.draft.bbgnBatchId?.trim() ||
+      `batch-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    deliveryBatchNumber: 1,
+    isDeliveryComplete: standaloneResolvedCompleted,
+  };
+  const standalonePayload = {
+    items: standaloneBatch.items,
+    __bbgn: standaloneBatch,
+    __bbgns: [standaloneBatch],
+    __bbgnCompleted: standaloneResolvedCompleted,
+    __standaloneBbgn: true,
+  };
+  const chunks = encodePayloadChunks(standalonePayload);
+  const compactIndex = buildCompactStoreIndex({
+    quoteNumber: bbgnRecord.bbgnNumber,
+    quoteDate: bbgnRecord.bbgnDate,
+    customerTaxCode: bbgnRecord.customerTaxCode,
+    customerName: bbgnRecord.customerName,
+    totalAmount: bbgnRecord.totalAmount,
+    bbgn: {
+      ...bbgnMeta,
+      count: 1,
+      completed: standaloneResolvedCompleted,
+    },
+  });
+  const baseRowValues = [standaloneId, bbgnRecord.updatedAt, compactIndex, ...chunks];
+
+  let existingRowNumber: number | null = null;
+  let dataRowCount = 1;
+  const existingRowDateKeys: string[] = [];
+  if (!tab.created) {
+    const indexRange = formatSheetRange(tab.title, 'A:C');
+    const indexRes = await sheetsFetch<RawValues>(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(indexRange)}`,
+      accessToken
+    );
+    const indexRows = indexRes.values ?? [];
+    dataRowCount = Math.max(1, indexRows.length);
+    if (indexRows.length === 0) {
+      await sheetsFetch(
+        `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+          formatSheetRange(tab.title, 'A1:D1')
+        )}?valueInputOption=RAW`,
+        accessToken,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ values: [HISTORY_STORE_HEADERS] }),
+        }
+      );
+    } else {
+      for (let i = 1; i < indexRows.length; i++) {
+        const row = indexRows[i];
+        const rowId = (row?.[0] ?? '').trim();
+        const rowIndexParts = (row?.[2] ?? '').split('|');
+        existingRowDateKeys.push(normalizeDateKeyForCompare(rowIndexParts[1] ?? ''));
+        if (rowId === standaloneId) {
+          existingRowNumber = i + 1;
+        }
+      }
+    }
+  }
+
+  if (existingRowNumber !== null) {
+    let existingCellCount = baseRowValues.length;
+    try {
+      const readLastCol = colIndexToLetter(Math.max(3, (tab.columnCount ?? 6) - 1));
+      const existingRowRes = await sheetsFetch<RawValues>(
+        `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+          formatSheetRange(tab.title, `A${existingRowNumber}:${readLastCol}${existingRowNumber}`)
+        )}`,
+        accessToken
+      );
+      existingCellCount = Math.max(existingCellCount, existingRowRes.values?.[0]?.length ?? 0);
+    } catch {
+      // Ignore read-length failure
+    }
+    const rowValues =
+      existingCellCount > baseRowValues.length
+        ? [...baseRowValues, ...Array<string>(existingCellCount - baseRowValues.length).fill('')]
+        : baseRowValues;
+    const writeLastCol = colIndexToLetter(rowValues.length - 1);
+    if (tab.columnCount < baseRowValues.length) {
+      await resizeSheetGrid(
+        metadata.spreadsheetId,
+        tab.sheetId,
+        Math.max(tab.rowCount, existingRowNumber),
+        baseRowValues.length,
+        accessToken
+      );
+    }
+    const checkStandalone = await verifySheetRowBeforeOverwrite(
+      metadata.spreadsheetId,
+      tab.title,
+      existingRowNumber,
+      standaloneId,
+      accessToken,
+      expectedUpdatedAt
+    );
+    if (rejectIfRowExists && !allowOverwriteNewer) {
+      throw new SheetConflictError(
+        `Số BBGN này đã tồn tại trên Google Sheet (${
+          checkStandalone.actualUpdatedAt || 'đã lưu trước đó'
+        }) từ một máy hoặc tab khác. Vui lòng tải lại hoặc đổi số BBGN khác để tránh ghi đè mất dữ liệu.`,
+        checkStandalone.actualUpdatedAt
+      );
+    }
+    if (checkStandalone.isNewerOnSheet && !allowOverwriteNewer) {
+      throw new SheetConflictError(
+        `BBGN này vừa được cập nhật mới hơn trên Google Sheet (${checkStandalone.actualUpdatedAt}) từ một tab hoặc thiết bị khác.`,
+        checkStandalone.actualUpdatedAt
+      );
+    }
+    const putRange = formatSheetRange(
+      tab.title,
+      `A${existingRowNumber}:${writeLastCol}${existingRowNumber}`
+    );
+    await sheetsFetch(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+        putRange
+      )}?valueInputOption=RAW`,
+      accessToken,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ values: [rowValues] }),
+      }
+    );
+    return {
+      metadata: { ...metadata, allTabs },
+      rowNumber: existingRowNumber,
+      id: standaloneId,
+      mode: 'updated_standalone',
+      bbgnDrafts: [standaloneBatch],
+      bbgnCount: 1,
+      bbgnCompleted: standaloneResolvedCompleted,
+      savedBatch: standaloneBatch,
+    };
+  }
+  const rowValues = baseRowValues;
+  const writeLastCol = colIndexToLetter(rowValues.length - 1);
+
+  if (tab.columnCount < rowValues.length) {
+    await resizeSheetGrid(
+      metadata.spreadsheetId,
+      tab.sheetId,
+      Math.max(tab.rowCount, dataRowCount + 1),
+      rowValues.length,
+      accessToken
+    );
+  }
+
+  const targetDateKey = normalizeDateKeyForCompare(bbgnRecord.bbgnDate);
+  let insertRowNumber = dataRowCount + 1;
+  if (targetDateKey) {
+    for (let i = 0; i < existingRowDateKeys.length; i++) {
+      const existingDateKey = existingRowDateKeys[i] ?? '';
+      if (existingDateKey && existingDateKey > targetDateKey) {
+        insertRowNumber = i + 2;
+        break;
+      }
+    }
+  }
+
+  if (insertRowNumber <= dataRowCount) {
+    await sheetsFetch(`${SHEETS_API_BASE}/${metadata.spreadsheetId}:batchUpdate`, accessToken, {
+      method: 'POST',
+      body: JSON.stringify({
+        requests: [
+          {
+            insertDimension: {
+              range: {
+                sheetId: tab.sheetId,
+                dimension: 'ROWS',
+                startIndex: insertRowNumber - 1,
+                endIndex: insertRowNumber,
+              },
+              inheritFromBefore: insertRowNumber > 2,
+            },
+          },
+        ],
+      }),
+    });
+  } else if (insertRowNumber > tab.rowCount) {
+    await resizeSheetGrid(
+      metadata.spreadsheetId,
+      tab.sheetId,
+      insertRowNumber,
+      Math.max(tab.columnCount, rowValues.length),
+      accessToken
+    );
+  }
+
+  const putRange = formatSheetRange(
+    tab.title,
+    `A${insertRowNumber}:${writeLastCol}${insertRowNumber}`
+  );
+  await sheetsFetch(
+    `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+      putRange
+    )}?valueInputOption=RAW`,
+    accessToken,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ values: [rowValues] }),
+    }
+  );
+  return {
+    metadata: { ...metadata, allTabs },
+    rowNumber: insertRowNumber,
+    id: standaloneId,
+    mode: 'created_standalone',
+    bbgnDrafts: [standaloneBatch],
+    bbgnCount: 1,
+    bbgnCompleted: standaloneBatch.isDeliveryComplete ?? true,
+    savedBatch: standaloneBatch,
+  };
+}
+
+export async function setQuoteBbgnCompletionInStoreSheet(params: {
+  spreadsheetUrlOrId: string;
+  accessToken: string;
+  targetQuote: { id: string; rowNumber?: number };
+  completed: boolean;
+  storeSheetTitle?: string;
+}): Promise<{ rowNumber: number; bbgnCompleted: boolean; bbgnCount: number; bbgnDrafts: BbgnDraft[] }> {
+  const { spreadsheetUrlOrId, accessToken, targetQuote, completed, storeSheetTitle } = params;
+  const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
+  const effectiveStoreTitle = (storeSheetTitle || '').trim() || HISTORY_STORE_SHEET_TITLE;
+  const normTarget = effectiveStoreTitle.normalize('NFC').toLocaleLowerCase('vi');
+  const storeTab = metadata.allTabs.find(
+    (t) => t.title.trim().normalize('NFC').toLocaleLowerCase('vi') === normTarget
+  );
+  if (!storeTab) {
+    throw new Error(`Không tìm thấy tab ${effectiveStoreTitle} trên Google Sheet.`);
+  }
+
+  interface RawValues {
+    values?: string[][];
+  }
+  const readLastCol = colIndexToLetter(Math.max(3, (storeTab.columnCount ?? 6) - 1));
+  let matchedRowNumber: number | null = null;
+  let matchedRowValues: string[] | null = null;
+
+  if (targetQuote.rowNumber && targetQuote.rowNumber >= 2) {
+    const rowRange = formatSheetRange(
+      storeTab.title,
+      `A${targetQuote.rowNumber}:${readLastCol}${targetQuote.rowNumber}`
+    );
+    const rowRes = await sheetsFetch<RawValues>(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(rowRange)}`,
+      accessToken
+    );
+    const row = rowRes.values?.[0];
+    if (row && (row[0] ?? '').trim() === targetQuote.id) {
+      matchedRowNumber = targetQuote.rowNumber;
+      matchedRowValues = row;
+    }
+  }
+  if (matchedRowNumber === null) {
+    const idRange = formatSheetRange(storeTab.title, 'A:A');
+    const idRes = await sheetsFetch<RawValues>(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(idRange)}`,
+      accessToken
+    );
+    const rows = idRes.values ?? [];
+    for (let i = 1; i < rows.length; i++) {
+      if ((rows[i]?.[0] ?? '').trim() === targetQuote.id) {
+        matchedRowNumber = i + 1;
+        break;
+      }
+    }
+    if (matchedRowNumber !== null) {
+      const rowRange = formatSheetRange(
+        storeTab.title,
+        `A${matchedRowNumber}:${readLastCol}${matchedRowNumber}`
+      );
+      const rowRes = await sheetsFetch<RawValues>(
+        `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(rowRange)}`,
+        accessToken
+      );
+      matchedRowValues = rowRes.values?.[0] ?? null;
+    }
+  }
+  if (matchedRowNumber === null || !matchedRowValues) {
+    throw new Error('Không tìm thấy dòng báo giá tương ứng trên _TitanQuoteStore.');
+  }
+
+  const indexParts = (matchedRowValues[2] ?? '').split('|');
+  const decoded = decodeStoreRowChunks(matchedRowValues.slice(3));
+  const latest = decoded.bbgnDrafts[decoded.bbgnDrafts.length - 1] ?? decoded.bbgnDraft;
+  const nowIso = new Date().toISOString();
+  const existingHdn = decoded.hdnDraft;
+  const existingHdnPointer = decoded.hdnPointer;
+  const existingHdnPrimaryRowId = (
+    indexParts[18] ||
+    existingHdnPointer?.primaryRowId ||
+    ''
+  ).trim();
+  const existingHdnMeta =
+    existingHdn || existingHdnPointer || indexParts[13] === '1'
+      ? {
+          serial: (
+            indexParts[14] ||
+            existingHdn?.serial ||
+            existingHdnPointer?.serial ||
+            '1C26TYY'
+          ).trim(),
+          invoiceNumber: (
+            indexParts[15] ||
+            existingHdn?.invoiceNumber ||
+            existingHdnPointer?.invoiceNumber ||
+            ''
+          ).trim(),
+          invoiceDate: (
+            indexParts[16] ||
+            existingHdn?.invoiceDate ||
+            existingHdnPointer?.invoiceDate ||
+            ''
+          ).trim(),
+          updatedAt: (
+            indexParts[17] ||
+            existingHdnPointer?.updatedAt ||
+            nowIso
+          ).trim(),
+          ...(existingHdnPrimaryRowId ? { primaryRowId: existingHdnPrimaryRowId } : {}),
+        }
+      : undefined;
+  const payload = decoded.quoteDraft
+    ? {
+        ...decoded.quoteDraft,
+        ...(latest ? { __bbgn: latest } : {}),
+        ...(decoded.bbgnDrafts.length > 0 ? { __bbgns: decoded.bbgnDrafts } : {}),
+        __bbgnCompleted: completed,
+        ...(existingHdn ? { __hdn: existingHdn } : {}),
+        ...(existingHdnPointer ? { __hdnPointer: existingHdnPointer } : {}),
+      }
+    : {
+        items: latest?.items ?? [],
+        ...(latest ? { __bbgn: latest } : {}),
+        ...(decoded.bbgnDrafts.length > 0 ? { __bbgns: decoded.bbgnDrafts } : {}),
+        __bbgnCompleted: completed,
+        __standaloneBbgn: decoded.isStandaloneBbgn,
+        ...(existingHdn ? { __hdn: existingHdn } : {}),
+        ...(existingHdnPointer ? { __hdnPointer: existingHdnPointer } : {}),
+      };
+  const chunks = encodePayloadChunks(payload);
+  const compactIndex = buildCompactStoreIndex({
+    quoteNumber: (indexParts[0] ?? '').trim(),
+    quoteDate: (indexParts[1] ?? '').trim(),
+    customerTaxCode: (indexParts[2] ?? '').trim(),
+    customerName: (indexParts[3] ?? '').trim(),
+    totalAmount: Number.parseFloat(indexParts[4] ?? '') || 0,
+    bbgn: {
+      bbgnNumber: (indexParts[5] ?? latest?.bbgnNumber ?? '').trim(),
+      bbgnDate: (indexParts[6] ?? latest?.bbgnDate ?? '').trim(),
+      hideUnitPrice: indexParts[7] === '1',
+      itemCount: Number.parseInt(indexParts[8] ?? '', 10) || latest?.items.length || 0,
+      totalAmount: Number.parseFloat(indexParts[9] ?? '') || 0,
+      updatedAt: nowIso,
+      count: Math.max(1, decoded.bbgnDrafts.length),
+      completed,
+    },
+    ...(existingHdnMeta ? { hdn: existingHdnMeta } : {}),
+  });
+  const baseRowValues = [targetQuote.id, matchedRowValues[1] ?? nowIso, compactIndex, ...chunks];
+  const rowValues =
+    matchedRowValues.length > baseRowValues.length
+      ? [
+          ...baseRowValues,
+          ...Array<string>(matchedRowValues.length - baseRowValues.length).fill(''),
+        ]
+      : baseRowValues;
+  const writeLastCol = colIndexToLetter(rowValues.length - 1);
+  if ((storeTab.columnCount ?? 4) < baseRowValues.length) {
+    await resizeSheetGrid(
+      metadata.spreadsheetId,
+      storeTab.sheetId,
+      Math.max(storeTab.rowCount ?? matchedRowNumber, matchedRowNumber),
+      baseRowValues.length,
+      accessToken
+    );
+  }
+  await verifySheetRowBeforeOverwrite(
+    metadata.spreadsheetId,
+    storeTab.title,
+    matchedRowNumber,
+    targetQuote.id,
+    accessToken
+  );
+  const putRange = formatSheetRange(
+    storeTab.title,
+    `A${matchedRowNumber}:${writeLastCol}${matchedRowNumber}`
+  );
+  await sheetsFetch(
+    `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+      putRange
+    )}?valueInputOption=RAW`,
+    accessToken,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ values: [rowValues] }),
+    }
+  );
+  return {
+    rowNumber: matchedRowNumber,
+    bbgnCompleted: completed,
+    bbgnCount: Math.max(1, decoded.bbgnDrafts.length),
+    bbgnDrafts: decoded.bbgnDrafts,
+  };
+}
+
+export async function deleteBbgnBatchFromStoreSheet(params: {
+  spreadsheetUrlOrId: string;
+  accessToken: string;
+  targetQuote: { id: string; rowNumber?: number };
+  batchId: string;
+  storeSheetTitle?: string;
+}): Promise<{
+  rowNumber: number;
+  bbgnDrafts: BbgnDraft[];
+  bbgnCount: number;
+  bbgnCompleted: boolean;
+  latestTotalAmount: number;
+  latestItemCount: number;
+  latestHideUnitPrice: boolean;
+}> {
+  const { spreadsheetUrlOrId, accessToken, targetQuote, batchId, storeSheetTitle } = params;
+  const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
+  const effectiveStoreTitle = (storeSheetTitle || '').trim() || HISTORY_STORE_SHEET_TITLE;
+  const normTarget = effectiveStoreTitle.normalize('NFC').toLocaleLowerCase('vi');
+  const storeTab = metadata.allTabs.find(
+    (t) => t.title.trim().normalize('NFC').toLocaleLowerCase('vi') === normTarget
+  );
+  if (!storeTab) {
+    throw new Error(`Không tìm thấy tab ${effectiveStoreTitle} trên Google Sheet.`);
+  }
+
+  interface RawValues {
+    values?: string[][];
+  }
+  const readLastCol = colIndexToLetter(Math.max(3, (storeTab.columnCount ?? 6) - 1));
+  let matchedRowNumber: number | null = null;
+  let matchedRowValues: string[] | null = null;
+
+  if (targetQuote.rowNumber && targetQuote.rowNumber >= 2) {
+    const rowRange = formatSheetRange(
+      storeTab.title,
+      `A${targetQuote.rowNumber}:${readLastCol}${targetQuote.rowNumber}`
+    );
+    const rowRes = await sheetsFetch<RawValues>(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(rowRange)}`,
+      accessToken
+    );
+    const row = rowRes.values?.[0];
+    if (row && (row[0] ?? '').trim() === targetQuote.id) {
+      matchedRowNumber = targetQuote.rowNumber;
+      matchedRowValues = row;
+    }
+  }
+  if (matchedRowNumber === null) {
+    // Fallback: scan column A only to locate shifted row
+    const idRange = formatSheetRange(storeTab.title, 'A:A');
+    const idRes = await sheetsFetch<RawValues>(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(idRange)}`,
+      accessToken
+    );
+    const rows = idRes.values ?? [];
+    for (let i = 1; i < rows.length; i++) {
+      if ((rows[i]?.[0] ?? '').trim() === targetQuote.id) {
+        matchedRowNumber = i + 1;
+        break;
+      }
+    }
+    if (matchedRowNumber !== null) {
+      const rowRange = formatSheetRange(
+        storeTab.title,
+        `A${matchedRowNumber}:${readLastCol}${matchedRowNumber}`
+      );
+      const rowRes = await sheetsFetch<RawValues>(
+        `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(rowRange)}`,
+        accessToken
+      );
+      matchedRowValues = rowRes.values?.[0] ?? null;
+    }
+  }
+  if (matchedRowNumber === null || !matchedRowValues) {
+    throw new Error('Không tìm thấy dòng báo giá tương ứng trên _TitanQuoteStore.');
+  }
+
+  const indexParts = (matchedRowValues[2] ?? '').split('|');
+  const decoded = decodeStoreRowChunks(matchedRowValues.slice(3));
+  const normalizedExisting = decoded.bbgnDrafts.map((b, idx) => ({
+    ...b,
+    bbgnBatchId: b.bbgnBatchId || `legacy-${targetQuote.id}-${idx + 1}`,
+    deliveryBatchNumber: b.deliveryBatchNumber ?? idx + 1,
+  }));
+  const remaining = normalizedExisting
+    .filter((b) => b.bbgnBatchId !== batchId)
+    .map((b, idx) => ({ ...b, deliveryBatchNumber: idx + 1 }));
+  const latest = remaining[remaining.length - 1];
+  const latestTotalAmount = latest
+    ? latest.items.reduce((sum, it) => sum + computeLineAmounts(it, latest.vatRate).lineTotal, 0)
+    : 0;
+  const latestItemCount = latest ? latest.items.length : 0;
+  const latestHideUnitPrice = latest ? Boolean(latest.hideUnitPrice) : false;
+  const nextCompleted = remaining.length > 0 ? Boolean(latest?.isDeliveryComplete) : false;
+  const nowIso = new Date().toISOString();
+
+  const existingHdn = decoded.hdnDraft;
+  const existingHdnPointer = decoded.hdnPointer;
+  const existingHdnPrimaryRowId = (
+    indexParts[18] ||
+    existingHdnPointer?.primaryRowId ||
+    ''
+  ).trim();
+  const existingHdnMeta =
+    existingHdn || existingHdnPointer || indexParts[13] === '1'
+      ? {
+          serial: (
+            indexParts[14] ||
+            existingHdn?.serial ||
+            existingHdnPointer?.serial ||
+            '1C26TYY'
+          ).trim(),
+          invoiceNumber: (
+            indexParts[15] ||
+            existingHdn?.invoiceNumber ||
+            existingHdnPointer?.invoiceNumber ||
+            ''
+          ).trim(),
+          invoiceDate: (
+            indexParts[16] ||
+            existingHdn?.invoiceDate ||
+            existingHdnPointer?.invoiceDate ||
+            ''
+          ).trim(),
+          updatedAt: (
+            indexParts[17] ||
+            existingHdnPointer?.updatedAt ||
+            nowIso
+          ).trim(),
+          ...(existingHdnPrimaryRowId ? { primaryRowId: existingHdnPrimaryRowId } : {}),
+        }
+      : undefined;
+  const payload = decoded.quoteDraft
+    ? {
+        ...decoded.quoteDraft,
+        ...(latest ? { __bbgn: latest, __bbgns: remaining, __bbgnCompleted: nextCompleted } : {}),
+        ...(existingHdn ? { __hdn: existingHdn } : {}),
+        ...(existingHdnPointer ? { __hdnPointer: existingHdnPointer } : {}),
+      }
+    : {
+        items: latest?.items ?? [],
+        ...(latest ? { __bbgn: latest, __bbgns: remaining, __bbgnCompleted: nextCompleted } : {}),
+        __standaloneBbgn: decoded.isStandaloneBbgn,
+        ...(existingHdn ? { __hdn: existingHdn } : {}),
+        ...(existingHdnPointer ? { __hdnPointer: existingHdnPointer } : {}),
+      };
+  const chunks = encodePayloadChunks(payload);
+  const compactIndex = buildCompactStoreIndex({
+    quoteNumber: (indexParts[0] ?? '').trim(),
+    quoteDate: (indexParts[1] ?? '').trim(),
+    customerTaxCode: (indexParts[2] ?? '').trim(),
+    customerName: (indexParts[3] ?? '').trim(),
+    totalAmount: Number.parseFloat(indexParts[4] ?? '') || 0,
+    ...(latest
+      ? {
+          bbgn: {
+            bbgnNumber: latest.bbgnNumber,
+            bbgnDate: latest.bbgnDate,
+            hideUnitPrice: latestHideUnitPrice,
+            itemCount: latestItemCount,
+            totalAmount: latestTotalAmount,
+            updatedAt: nowIso,
+            count: remaining.length,
+            completed: nextCompleted,
+          },
+        }
+      : {}),
+    ...(existingHdnMeta ? { hdn: existingHdnMeta } : {}),
+  });
+  const baseRowValues = [targetQuote.id, matchedRowValues[1] ?? nowIso, compactIndex, ...chunks];
+  const rowValues =
+    matchedRowValues.length > baseRowValues.length
+      ? [
+          ...baseRowValues,
+          ...Array<string>(matchedRowValues.length - baseRowValues.length).fill(''),
+        ]
+      : baseRowValues;
+  const writeLastCol = colIndexToLetter(rowValues.length - 1);
+  if ((storeTab.columnCount ?? 4) < baseRowValues.length) {
+    await resizeSheetGrid(
+      metadata.spreadsheetId,
+      storeTab.sheetId,
+      Math.max(storeTab.rowCount ?? matchedRowNumber, matchedRowNumber),
+      baseRowValues.length,
+      accessToken
+    );
+  }
+  await verifySheetRowBeforeOverwrite(
+    metadata.spreadsheetId,
+    storeTab.title,
+    matchedRowNumber,
+    targetQuote.id,
+    accessToken
+  );
+  const putRange = formatSheetRange(
+    storeTab.title,
+    `A${matchedRowNumber}:${writeLastCol}${matchedRowNumber}`
+  );
+  await sheetsFetch(
+    `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+      putRange
+    )}?valueInputOption=RAW`,
+    accessToken,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ values: [rowValues] }),
+    }
+  );
+  return {
+    rowNumber: matchedRowNumber,
+    bbgnDrafts: remaining,
+    bbgnCount: remaining.length,
+    bbgnCompleted: nextCompleted,
+    latestTotalAmount,
+    latestItemCount,
+    latestHideUnitPrice,
+  };
+}
+
+export async function deleteStoreRowFromSheet(params: {
+  spreadsheetUrlOrId: string;
+  accessToken: string;
+  targetId: string;
+  rowNumber?: number;
+  storeSheetTitle?: string;
+}): Promise<{ deleted: boolean; rowNumber?: number }> {
+  const { spreadsheetUrlOrId, accessToken, targetId, rowNumber, storeSheetTitle } = params;
+  const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
+  const effectiveStoreTitle = (storeSheetTitle || '').trim() || HISTORY_STORE_SHEET_TITLE;
+  const normTarget = effectiveStoreTitle.normalize('NFC').toLocaleLowerCase('vi');
+  const storeTab = metadata.allTabs.find(
+    (t) => t.title.trim().normalize('NFC').toLocaleLowerCase('vi') === normTarget
+  );
+  if (!storeTab) {
+    return { deleted: false };
+  }
+
+  interface RawValues {
+    values?: string[][];
+  }
+  let matchedRowNumber: number | null = null;
+  if (rowNumber && rowNumber >= 2) {
+    const idCellRange = formatSheetRange(storeTab.title, `A${rowNumber}`);
+    const cellRes = await sheetsFetch<RawValues>(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(idCellRange)}`,
+      accessToken
+    );
+    if ((cellRes.values?.[0]?.[0] ?? '').trim() === targetId) {
+      matchedRowNumber = rowNumber;
+    }
+  }
+  if (matchedRowNumber === null) {
+    const idRange = formatSheetRange(storeTab.title, 'A:A');
+    const idRes = await sheetsFetch<RawValues>(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(idRange)}`,
+      accessToken
+    );
+    const rows = idRes.values ?? [];
+    for (let i = 1; i < rows.length; i++) {
+      if ((rows[i]?.[0] ?? '').trim() === targetId) {
+        matchedRowNumber = i + 1;
+        break;
+      }
+    }
+  }
+  if (matchedRowNumber === null) {
+    return { deleted: false };
+  }
+
+  await sheetsFetch(`${SHEETS_API_BASE}/${metadata.spreadsheetId}:batchUpdate`, accessToken, {
+    method: 'POST',
+    body: JSON.stringify({
+      requests: [
+        {
+          deleteDimension: {
+            range: {
+              sheetId: storeTab.sheetId,
+              dimension: 'ROWS',
+              startIndex: matchedRowNumber - 1,
+              endIndex: matchedRowNumber,
+            },
+          },
+        },
+      ],
+    }),
+  });
+  return { deleted: true, rowNumber: matchedRowNumber };
 }
 
 export const SYSTEM_CONFIG_SHEET_TITLE = '_SYSTEM_CONFIG';
@@ -2069,6 +4802,10 @@ export interface SystemSheetLinks {
   quotationLookupUrl: string;
   historyStoreUrl: string;
   historyLookupUrl: string;
+  unifiedDataSheetUrl?: string;
+  quotationLookupTab?: string;
+  historyStoreTab?: string;
+  historyLookupTab?: string;
 }
 
 export interface SystemPdfPrefs {
@@ -2186,6 +4923,10 @@ export async function fetchSystemConfigFromSheet(
       'quotationLookupUrl',
       'historyStoreUrl',
       'historyLookupUrl',
+      'unifiedDataSheetUrl',
+      'quotationLookupTab',
+      'historyStoreTab',
+      'historyLookupTab',
     ];
     for (const k of keys) {
       const val = sheetLinksObj[k];
@@ -2218,6 +4959,7 @@ export async function fetchSystemConfigFromSheet(
       'origin',
       'paymentMethod',
       'paymentTerm',
+      'highlightNotes',
       'notes',
     ];
     for (const k of qKeys) {
@@ -2251,6 +4993,18 @@ export async function fetchSystemConfigFromSheet(
   };
 }
 
+function mergeDailySeqMax(
+  base: Record<string, number>,
+  incoming: Record<string, number>
+): Record<string, number> {
+  const merged: Record<string, number> = { ...base };
+  for (const [k, v] of Object.entries(incoming)) {
+    if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) continue;
+    merged[k] = Math.max(merged[k] ?? 0, Math.floor(v));
+  }
+  return merged;
+}
+
 export async function saveSystemConfigToSheet(
   spreadsheetUrlOrId: string,
   accessToken: string,
@@ -2261,11 +5015,87 @@ export async function saveSystemConfigToSheet(
     sheetLinks: SystemSheetLinks;
     pdfPrefs: SystemPdfPrefs;
     quotationDefaults: QuotationDefaults;
+  },
+  options?: {
+    expectedUpdatedAt?: string;
+    allowOverwriteNewer?: boolean;
   }
-): Promise<{ metadata: SheetMetadata; updatedAt: string }> {
+): Promise<{
+  metadata: SheetMetadata;
+  updatedAt: string;
+  mergedDailySeq: Record<string, number>;
+  skippedStaleConfig?: boolean;
+  remoteUpdatedAt?: string;
+}> {
   const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
   const allTabs = [...metadata.allTabs];
   const updatedAt = new Date().toISOString();
+
+  // Merge remote daily_seq_v1 using Math.max so multiple devices never reset counters backwards,
+  // and guard against stale tabs wiping newer seller_profile / catalog_v1 written by another device.
+  let mergedDailySeq: Record<string, number> = { ...payload.dailySeq };
+  let remoteUpdatedAt = '';
+  let seqRowIndex = -1;
+  const normConfigTitle = SYSTEM_CONFIG_SHEET_TITLE.toLocaleLowerCase('vi');
+  const existingConfigTab = allTabs.find(
+    (t) => t.title.trim().toLocaleLowerCase('vi') === normConfigTitle
+  );
+  if (existingConfigTab) {
+    try {
+      const range = formatSheetRange(
+        existingConfigTab.title,
+        `A1:D${Math.max(2, existingConfigTab.rowCount ?? 30)}`
+      );
+      const existingRes = await sheetsFetch<{ values?: string[][] }>(
+        `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(range)}`,
+        accessToken
+      );
+      const existingRows = existingRes.values ?? [];
+      for (let i = 1; i < existingRows.length; i++) {
+        const key = (existingRows[i]?.[0] ?? '').trim();
+        if (key === 'daily_seq_v1') {
+          seqRowIndex = i + 1;
+          const remoteSeq = parseDailySeqJson(existingRows[i]?.slice(3).join('') ?? '');
+          if (remoteSeq) {
+            mergedDailySeq = mergeDailySeqMax(remoteSeq, payload.dailySeq);
+          }
+        } else if (key === 'updated_at') {
+          remoteUpdatedAt = (existingRows[i]?.[3] ?? existingRows[i]?.[1] ?? '').trim();
+        }
+      }
+    } catch {
+      // Proceed with local dailySeq if reading remote config fails transiently
+    }
+  }
+
+  const isRemoteNewer = Boolean(
+    !options?.allowOverwriteNewer &&
+      options?.expectedUpdatedAt &&
+      remoteUpdatedAt &&
+      remoteUpdatedAt > options.expectedUpdatedAt
+  );
+  if (isRemoteNewer && existingConfigTab && seqRowIndex > 0) {
+    // Only merge daily_seq_v1 without overwriting newer seller/catalog/defaults from another machine
+    await sheetsFetch(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+        formatSheetRange(existingConfigTab.title, `B${seqRowIndex}:D${seqRowIndex}`)
+      )}?valueInputOption=RAW`,
+      accessToken,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          values: [[updatedAt, 'Bộ đếm số báo giá theo ngày và từng công ty', JSON.stringify(mergedDailySeq)]],
+        }),
+      }
+    );
+    return {
+      metadata: { ...metadata, allTabs },
+      updatedAt: remoteUpdatedAt,
+      mergedDailySeq,
+      skippedStaleConfig: true,
+      remoteUpdatedAt,
+    };
+  }
 
   const { logoDataUrl, stampDataUrl, ...sellerWithoutImages } = payload.seller;
   const entries: Array<{ key: string; description: string; value: string }> = [
@@ -2297,7 +5127,7 @@ export async function saveSystemConfigToSheet(
     {
       key: 'daily_seq_v1',
       description: 'Bộ đếm số báo giá theo ngày và từng công ty',
-      value: JSON.stringify(payload.dailySeq),
+      value: JSON.stringify(mergedDailySeq),
     },
     {
       key: 'sheet_links_v1',
@@ -2383,7 +5213,7 @@ export async function saveSystemConfigToSheet(
     );
   }
 
-  return { metadata: { ...metadata, allTabs }, updatedAt };
+  return { metadata: { ...metadata, allTabs }, updatedAt, mergedDailySeq };
 }
 
 export async function createSystemConfigSpreadsheet(accessToken: string): Promise<{
@@ -2434,3 +5264,1356 @@ export async function createSystemConfigSpreadsheet(accessToken: string): Promis
   };
 }
 
+// ============================================================
+// Isolated HĐN (Hóa đơn nháp) store tab (_TitanHdnStore)
+// Keeps _TitanQuoteStore completely untouched.
+// ============================================================
+
+export const HDN_STORE_SHEET_TITLE = '_TitanHdnStore';
+const HDN_STORE_HEADERS = ['id', 'updated_at', 'index', 'payload_v1'];
+
+export function buildArchivedHdnId(draft: HdnDraft): string {
+  const serial = (draft.serial || '1C26TYY').trim().toUpperCase();
+  const num = (draft.invoiceNumber || '').trim().toUpperCase();
+  const date = (draft.invoiceDate || '').trim();
+  if (num) return `hdn|${serial}|${num}|${date}`;
+  const qNum = (draft.sourceQuoteNumber || '').trim().toUpperCase();
+  if (qNum) return `hdn|${serial}|BG-${qNum}|${date}`;
+  return `hdn|DRAFT-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+}
+
+function buildCompactHdnIndex(hdn: ArchivedHdn): string {
+  return [
+    hdn.serial || '',
+    hdn.invoiceNumber || '',
+    hdn.invoiceDate || '',
+    hdn.customerTaxCode || '',
+    (hdn.customerName || '').replace(/\|/g, ' '),
+    String(hdn.itemCount || 0),
+    String(Math.round(hdn.totalAmount || 0)),
+    hdn.sourceQuoteNumber || '',
+    hdn.sourceQuoteKey || '',
+  ].join('|');
+}
+
+export async function fetchArchivedHdnsFromSheet(
+  spreadsheetUrlOrId: string,
+  accessToken: string
+): Promise<ArchivedHdn[]> {
+  const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
+  const normTarget = HDN_STORE_SHEET_TITLE.toLocaleLowerCase('vi');
+  const tab = metadata.allTabs.find(
+    (t) => t.title.trim().toLocaleLowerCase('vi') === normTarget
+  );
+  if (!tab) return [];
+
+  interface RawValues {
+    values?: string[][];
+  }
+  const res = await sheetsFetch<RawValues>(
+    `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+      formatSheetRange(tab.title, 'A:Z')
+    )}`,
+    accessToken
+  );
+  const rows = res.values ?? [];
+  const results: ArchivedHdn[] = [];
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i];
+    const id = (row?.[0] ?? '').trim();
+    if (!id) continue;
+    const updatedAt = (row?.[1] ?? '').trim();
+    const parts = (row?.[2] ?? '').split('|');
+    const chunks = (row ?? []).slice(3);
+    const rawJson = chunks.join('');
+    let draft: HdnDraft | undefined;
+    let corruptReason: string | null = null;
+    if (rawJson.trim()) {
+      try {
+        const parsed = JSON.parse(rawJson) as unknown;
+        if (parsed && typeof parsed === 'object' && Array.isArray((parsed as HdnDraft).items)) {
+          draft = parsed as HdnDraft;
+        } else {
+          corruptReason = 'Cấu trúc JSON hóa đơn nháp không hợp lệ';
+        }
+      } catch {
+        corruptReason = 'Dữ liệu JSON bị hỏng';
+      }
+    }
+    const totalRaw = Number(parts[6] ?? '0');
+    const itemCountRaw = Number(parts[5] ?? '0');
+    results.push({
+      id,
+      rowNumber: i + 1,
+      sourceSheetUrl: spreadsheetUrlOrId,
+      updatedAt,
+      serial: parts[0] || draft?.serial || '1C26TYY',
+      invoiceNumber: parts[1] || draft?.invoiceNumber || '',
+      invoiceDate: parts[2] || draft?.invoiceDate || '',
+      customerTaxCode: parts[3] || draft?.customerTaxCode || '',
+      customerName: parts[4] || draft?.customerName || '',
+      itemCount: Number.isFinite(itemCountRaw) ? itemCountRaw : draft?.items.length ?? 0,
+      totalAmount: Number.isFinite(totalRaw) ? totalRaw : 0,
+      ...(parts[7] || draft?.sourceQuoteNumber
+        ? { sourceQuoteNumber: parts[7] || draft?.sourceQuoteNumber || '' }
+        : {}),
+      ...(parts[8] || draft?.sourceQuoteKey
+        ? { sourceQuoteKey: parts[8] || draft?.sourceQuoteKey || '' }
+        : {}),
+      ...(draft?.sourceArchivedId ? { sourceArchivedId: draft.sourceArchivedId } : {}),
+      ...(draft ? { draft } : {}),
+      ...(corruptReason ? { isCorrupted: true, corruptReason } : {}),
+    });
+  }
+  return results;
+}
+
+export async function upsertHdnToStoreSheet(
+  spreadsheetUrlOrId: string,
+  accessToken: string,
+  record: ArchivedHdn
+): Promise<{ rowNumber: number; mode: 'created' | 'updated' }> {
+  if (!record.draft) {
+    throw new Error('Thiếu dữ liệu chi tiết hóa đơn nháp để lưu.');
+  }
+  const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
+  const chunks = encodePayloadChunks(record.draft);
+  const neededCols = 3 + chunks.length;
+  const tab = await ensureSheetTabExists(
+    metadata.spreadsheetId,
+    accessToken,
+    HDN_STORE_SHEET_TITLE,
+    [...metadata.allTabs],
+    2,
+    Math.max(4, neededCols)
+  );
+  if (tab.created) {
+    await sheetsFetch(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+        formatSheetRange(tab.title, 'A1:D1')
+      )}?valueInputOption=RAW`,
+      accessToken,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ values: [HDN_STORE_HEADERS] }),
+      }
+    );
+  }
+
+  interface RawValues {
+    values?: string[][];
+  }
+  let matchedRow: number | null = null;
+  if (!tab.created) {
+    const idRes = await sheetsFetch<RawValues>(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+        formatSheetRange(tab.title, 'A:A')
+      )}`,
+      accessToken
+    );
+    const idRows = idRes.values ?? [];
+    for (let i = 1; i < idRows.length; i++) {
+      if ((idRows[i]?.[0] ?? '').trim() === record.id) {
+        matchedRow = i + 1;
+        break;
+      }
+    }
+  }
+
+  const rowValues = [record.id, record.updatedAt, buildCompactHdnIndex(record), ...chunks];
+  if (matchedRow !== null) {
+    await sheetsFetch(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+        formatSheetRange(tab.title, `A${matchedRow}:Z${matchedRow}`)
+      )}?valueInputOption=RAW`,
+      accessToken,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ values: [rowValues] }),
+      }
+    );
+    return { rowNumber: matchedRow, mode: 'updated' };
+  }
+
+  const appendRes = await sheetsFetch<{ updates?: { updatedRange?: string } }>(
+    `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+      formatSheetRange(tab.title, 'A:D')
+    )}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({ values: [rowValues] }),
+    }
+  );
+  const match = /!A(\d+)/.exec(appendRes.updates?.updatedRange ?? '');
+  return { rowNumber: match?.[1] ? Number(match[1]) : 2, mode: 'created' };
+}
+
+export async function deleteHdnFromStoreSheet(
+  spreadsheetUrlOrId: string,
+  accessToken: string,
+  targetId: string
+): Promise<{ deleted: boolean }> {
+  const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
+  const normTarget = HDN_STORE_SHEET_TITLE.toLocaleLowerCase('vi');
+  const tab = metadata.allTabs.find(
+    (t) => t.title.trim().toLocaleLowerCase('vi') === normTarget
+  );
+  if (!tab) return { deleted: false };
+
+  interface RawValues {
+    values?: string[][];
+  }
+  const idRes = await sheetsFetch<RawValues>(
+    `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+      formatSheetRange(tab.title, 'A:A')
+    )}`,
+    accessToken
+  );
+  const rows = idRes.values ?? [];
+  let matchedRow: number | null = null;
+  for (let i = 1; i < rows.length; i++) {
+    if ((rows[i]?.[0] ?? '').trim() === targetId) {
+      matchedRow = i + 1;
+      break;
+    }
+  }
+  if (matchedRow === null) return { deleted: false };
+
+  await sheetsFetch(`${SHEETS_API_BASE}/${metadata.spreadsheetId}:batchUpdate`, accessToken, {
+    method: 'POST',
+    body: JSON.stringify({
+      requests: [
+        {
+          deleteDimension: {
+            range: {
+              sheetId: tab.sheetId,
+              dimension: 'ROWS',
+              startIndex: matchedRow - 1,
+              endIndex: matchedRow,
+            },
+          },
+        },
+      ],
+    }),
+  });
+  return { deleted: true };
+}
+
+/**
+ * Updates the exact Báo giá row in `_TitanQuoteStore` (works for BOTH primary
+ * and secondary/lookup spreadsheet links!) to attach or update `__hdn` while
+ * preserving the quote draft and any linked BBGN batches intact.
+ */
+export async function upsertHdnToQuoteStoreSheet(params: {
+  spreadsheetUrlOrId: string;
+  accessToken: string;
+  targetQuoteId: string;
+  targetRowNumber?: number;
+  hdnDraft: HdnDraft;
+  updatedAt: string;
+  expectedUpdatedAt?: string;
+  allowOverwriteNewer?: boolean;
+  storeSheetTitle?: string;
+}): Promise<{ rowNumber: number; updated: boolean; hdnDraft: HdnDraft }> {
+  const {
+    spreadsheetUrlOrId,
+    accessToken,
+    targetQuoteId,
+    targetRowNumber,
+    hdnDraft,
+    updatedAt,
+    expectedUpdatedAt,
+    allowOverwriteNewer,
+    storeSheetTitle,
+  } = params;
+  const cleanId = targetQuoteId.startsWith('lookup-')
+    ? targetQuoteId.slice('lookup-'.length)
+    : targetQuoteId;
+  const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
+  const effectiveStoreTitle = (storeSheetTitle || '').trim() || HISTORY_STORE_SHEET_TITLE;
+  const normTarget = effectiveStoreTitle.normalize('NFC').toLocaleLowerCase('vi');
+  const storeTab = metadata.allTabs.find(
+    (t) => t.title.trim().normalize('NFC').toLocaleLowerCase('vi') === normTarget
+  );
+  if (!storeTab) {
+    throw new Error(`Không tìm thấy tab ${effectiveStoreTitle} trên Google Sheet để cập nhật HĐN.`);
+  }
+
+  interface RawValues {
+    values?: string[][];
+  }
+  const readLastCol = colIndexToLetter(Math.max(3, (storeTab.columnCount ?? 6) - 1));
+  let matchedRowNumber: number | null = null;
+  let matchedRowValues: string[] | null = null;
+
+  if (targetRowNumber && targetRowNumber >= 2) {
+    const rowRange = formatSheetRange(
+      storeTab.title,
+      `A${targetRowNumber}:${readLastCol}${targetRowNumber}`
+    );
+    const rowRes = await sheetsFetch<RawValues>(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(rowRange)}`,
+      accessToken
+    );
+    const row = rowRes.values?.[0];
+    if (row && (row[0] ?? '').trim() === cleanId) {
+      matchedRowNumber = targetRowNumber;
+      matchedRowValues = row;
+    }
+  }
+
+  if (matchedRowNumber === null) {
+    const idRange = formatSheetRange(storeTab.title, 'A:A');
+    const idRes = await sheetsFetch<RawValues>(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(idRange)}`,
+      accessToken
+    );
+    const idRows = idRes.values ?? [];
+    for (let i = 1; i < idRows.length; i++) {
+      if ((idRows[i]?.[0] ?? '').trim() === cleanId) {
+        matchedRowNumber = i + 1;
+        break;
+      }
+    }
+    if (matchedRowNumber !== null) {
+      const rowRange = formatSheetRange(
+        storeTab.title,
+        `A${matchedRowNumber}:${readLastCol}${matchedRowNumber}`
+      );
+      const rowRes = await sheetsFetch<RawValues>(
+        `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(rowRange)}`,
+        accessToken
+      );
+      matchedRowValues = rowRes.values?.[0] ?? null;
+    }
+  }
+
+  if (matchedRowNumber === null || !matchedRowValues) {
+    return { rowNumber: -1, updated: false, hdnDraft };
+  }
+
+  const remoteUpdatedAt = (matchedRowValues[1] ?? '').trim();
+  const isNewerOnSheet = Boolean(
+    expectedUpdatedAt &&
+      remoteUpdatedAt &&
+      remoteUpdatedAt !== expectedUpdatedAt &&
+      remoteUpdatedAt > expectedUpdatedAt
+  );
+  if (isNewerOnSheet && !allowOverwriteNewer) {
+    throw new SheetConflictError(
+      `Hóa đơn nháp/dòng dữ liệu này vừa được cập nhật mới hơn trên Google Sheet (${remoteUpdatedAt}) từ một tab hoặc thiết bị khác.`,
+      remoteUpdatedAt
+    );
+  }
+
+  const indexParts = (matchedRowValues[2] ?? '').split('|');
+  const decoded = decodeStoreRowChunks(matchedRowValues.slice(3));
+  const savedHdn: HdnDraft = {
+    ...hdnDraft,
+    sourceArchivedId: targetQuoteId,
+    sourceRowNumber: matchedRowNumber,
+    sourceSheetUrl: spreadsheetUrlOrId,
+  };
+  const hdnForStorage = dedupeHdnDraftForStorage(savedHdn);
+  const latestBbgn = decoded.bbgnDrafts[decoded.bbgnDrafts.length - 1] ?? decoded.bbgnDraft;
+  const mergedPayload = decoded.isStandaloneBbgn && latestBbgn
+    ? {
+        items: latestBbgn.items,
+        __bbgn: latestBbgn,
+        __bbgns: decoded.bbgnDrafts.length > 0 ? decoded.bbgnDrafts : [latestBbgn],
+        ...(decoded.bbgnCompleted !== null ? { __bbgnCompleted: decoded.bbgnCompleted } : {}),
+        __standaloneBbgn: true,
+        __hdn: hdnForStorage,
+      }
+    : decoded.quoteDraft
+      ? {
+          ...decoded.quoteDraft,
+          ...(latestBbgn
+            ? {
+                __bbgn: latestBbgn,
+                __bbgns: decoded.bbgnDrafts.length > 0 ? decoded.bbgnDrafts : [latestBbgn],
+                __bbgnCompleted: decoded.bbgnCompleted ?? true,
+              }
+            : {}),
+          __hdn: hdnForStorage,
+        }
+      : {
+          items: hdnForStorage.items,
+          __hdn: hdnForStorage,
+        };
+
+  const hasBbgnMeta =
+    Boolean((indexParts[5] ?? '').trim()) ||
+    Boolean((indexParts[6] ?? '').trim()) ||
+    Boolean((indexParts[10] ?? '').trim()) ||
+    Boolean((indexParts[11] ?? '').trim()) ||
+    Boolean(latestBbgn);
+  const bbgnMeta =
+    hasBbgnMeta && latestBbgn
+      ? {
+          bbgnNumber: (indexParts[5] ?? latestBbgn.bbgnNumber).trim(),
+          bbgnDate: (indexParts[6] ?? latestBbgn.bbgnDate).trim(),
+          hideUnitPrice: indexParts[7] === '1',
+          itemCount: Number.parseInt(indexParts[8] ?? '', 10) || latestBbgn.items.length,
+          totalAmount: Number.parseFloat(indexParts[9] ?? '') || 0,
+          updatedAt: (indexParts[10] ?? updatedAt).trim(),
+          count:
+            Number.parseInt(indexParts[11] ?? '', 10) || Math.max(1, decoded.bbgnDrafts.length),
+          completed: decoded.bbgnCompleted ?? (indexParts[12] === '0' ? false : true),
+        }
+      : undefined;
+
+  const compactIndex = buildCompactStoreIndex({
+    quoteNumber: (indexParts[0] ?? savedHdn.sourceQuoteNumber ?? '').trim(),
+    quoteDate: (indexParts[1] ?? savedHdn.invoiceDate).trim(),
+    customerTaxCode: (indexParts[2] ?? savedHdn.customerTaxCode).trim(),
+    customerName: (indexParts[3] ?? savedHdn.customerName).trim(),
+    totalAmount: Number.parseFloat(indexParts[4] ?? '') || 0,
+    ...(bbgnMeta ? { bbgn: bbgnMeta } : {}),
+    hdn: {
+      serial: savedHdn.serial || '1C26TYY',
+      invoiceNumber: savedHdn.invoiceNumber || '',
+      invoiceDate: savedHdn.invoiceDate || '',
+      updatedAt,
+    },
+  });
+
+  const chunks = encodePayloadChunks(mergedPayload);
+  const baseRowValues = [cleanId, updatedAt, compactIndex, ...chunks];
+  const rowValues =
+    matchedRowValues.length > baseRowValues.length
+      ? [
+          ...baseRowValues,
+          ...Array<string>(matchedRowValues.length - baseRowValues.length).fill(''),
+        ]
+      : baseRowValues;
+  const writeLastCol = colIndexToLetter(rowValues.length - 1);
+  if ((storeTab.columnCount ?? 0) < baseRowValues.length) {
+    await resizeSheetGrid(
+      metadata.spreadsheetId,
+      storeTab.sheetId,
+      Math.max(storeTab.rowCount ?? matchedRowNumber, matchedRowNumber),
+      baseRowValues.length,
+      accessToken
+    );
+  }
+  await sheetsFetch(
+    `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+      formatSheetRange(storeTab.title, `A${matchedRowNumber}:${writeLastCol}${matchedRowNumber}`)
+    )}?valueInputOption=RAW`,
+    accessToken,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ values: [rowValues] }),
+    }
+  );
+  return { rowNumber: matchedRowNumber, updated: true, hdnDraft: savedHdn };
+}
+
+/**
+ * Writes a tiny pointer (`__hdnPointer` + compact index [13..18]) on secondary Báo giá rows
+ * when multiple Báo giá are combined into 1 HĐN stored on a single primary row.
+ */
+export async function upsertHdnPointerToQuoteStoreSheet(params: {
+  spreadsheetUrlOrId: string;
+  accessToken: string;
+  targetQuoteId: string;
+  targetRowNumber?: number;
+  pointer: HdnPointerMeta;
+  updatedAt: string;
+  storeSheetTitle?: string;
+}): Promise<{ rowNumber: number; updated: boolean }> {
+  const {
+    spreadsheetUrlOrId,
+    accessToken,
+    targetQuoteId,
+    targetRowNumber,
+    pointer,
+    updatedAt,
+    storeSheetTitle,
+  } = params;
+  const cleanId = targetQuoteId.startsWith('lookup-')
+    ? targetQuoteId.slice('lookup-'.length)
+    : targetQuoteId;
+  const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
+  const effectiveStoreTitle = (storeSheetTitle || '').trim() || HISTORY_STORE_SHEET_TITLE;
+  const normTarget = effectiveStoreTitle.normalize('NFC').toLocaleLowerCase('vi');
+  const storeTab = metadata.allTabs.find(
+    (t) => t.title.trim().normalize('NFC').toLocaleLowerCase('vi') === normTarget
+  );
+  if (!storeTab) {
+    return { rowNumber: -1, updated: false };
+  }
+
+  interface RawValues {
+    values?: string[][];
+  }
+  const readLastCol = colIndexToLetter(Math.max(3, (storeTab.columnCount ?? 6) - 1));
+  let matchedRowNumber: number | null = null;
+  let matchedRowValues: string[] | null = null;
+
+  if (targetRowNumber && targetRowNumber >= 2) {
+    const rowRange = formatSheetRange(
+      storeTab.title,
+      `A${targetRowNumber}:${readLastCol}${targetRowNumber}`
+    );
+    const rowRes = await sheetsFetch<RawValues>(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(rowRange)}`,
+      accessToken
+    );
+    const row = rowRes.values?.[0];
+    if (row && (row[0] ?? '').trim() === cleanId) {
+      matchedRowNumber = targetRowNumber;
+      matchedRowValues = row;
+    }
+  }
+
+  if (matchedRowNumber === null) {
+    const idRes = await sheetsFetch<RawValues>(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+        formatSheetRange(storeTab.title, 'A:A')
+      )}`,
+      accessToken
+    );
+    const idRows = idRes.values ?? [];
+    for (let i = 1; i < idRows.length; i++) {
+      if ((idRows[i]?.[0] ?? '').trim() === cleanId) {
+        matchedRowNumber = i + 1;
+        break;
+      }
+    }
+    if (matchedRowNumber !== null) {
+      const rowRange = formatSheetRange(
+        storeTab.title,
+        `A${matchedRowNumber}:${readLastCol}${matchedRowNumber}`
+      );
+      const rowRes = await sheetsFetch<RawValues>(
+        `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(rowRange)}`,
+        accessToken
+      );
+      matchedRowValues = rowRes.values?.[0] ?? null;
+    }
+  }
+
+  if (matchedRowNumber === null || !matchedRowValues) {
+    return { rowNumber: -1, updated: false };
+  }
+
+  const indexParts = (matchedRowValues[2] ?? '').split('|');
+  const decoded = decodeStoreRowChunks(matchedRowValues.slice(3));
+  const latestBbgn = decoded.bbgnDrafts[decoded.bbgnDrafts.length - 1] ?? decoded.bbgnDraft;
+
+  const mergedPayload = decoded.isStandaloneBbgn && latestBbgn
+    ? {
+        items: latestBbgn.items,
+        __bbgn: latestBbgn,
+        __bbgns: decoded.bbgnDrafts.length > 0 ? decoded.bbgnDrafts : [latestBbgn],
+        ...(decoded.bbgnCompleted !== null ? { __bbgnCompleted: decoded.bbgnCompleted } : {}),
+        __standaloneBbgn: true,
+        __hdnPointer: pointer,
+      }
+    : decoded.quoteDraft
+      ? {
+          ...decoded.quoteDraft,
+          ...(latestBbgn
+            ? {
+                __bbgn: latestBbgn,
+                __bbgns: decoded.bbgnDrafts.length > 0 ? decoded.bbgnDrafts : [latestBbgn],
+                __bbgnCompleted: decoded.bbgnCompleted ?? true,
+              }
+            : {}),
+          __hdnPointer: pointer,
+        }
+      : {
+          items: [],
+          __hdnPointer: pointer,
+        };
+
+  const hasBbgnMeta =
+    Boolean((indexParts[5] ?? '').trim()) ||
+    Boolean((indexParts[6] ?? '').trim()) ||
+    Boolean((indexParts[10] ?? '').trim()) ||
+    Boolean((indexParts[11] ?? '').trim()) ||
+    Boolean(latestBbgn);
+  const bbgnMeta =
+    hasBbgnMeta && latestBbgn
+      ? {
+          bbgnNumber: (indexParts[5] ?? latestBbgn.bbgnNumber).trim(),
+          bbgnDate: (indexParts[6] ?? latestBbgn.bbgnDate).trim(),
+          hideUnitPrice: indexParts[7] === '1',
+          itemCount: Number.parseInt(indexParts[8] ?? '', 10) || latestBbgn.items.length,
+          totalAmount: Number.parseFloat(indexParts[9] ?? '') || 0,
+          updatedAt: (indexParts[10] ?? updatedAt).trim(),
+          count:
+            Number.parseInt(indexParts[11] ?? '', 10) || Math.max(1, decoded.bbgnDrafts.length),
+          completed: decoded.bbgnCompleted ?? (indexParts[12] === '0' ? false : true),
+        }
+      : undefined;
+
+  const compactIndex = buildCompactStoreIndex({
+    quoteNumber: (indexParts[0] ?? '').trim(),
+    quoteDate: (indexParts[1] ?? '').trim(),
+    customerTaxCode: (indexParts[2] ?? '').trim(),
+    customerName: (indexParts[3] ?? '').trim(),
+    totalAmount: Number.parseFloat(indexParts[4] ?? '') || 0,
+    ...(bbgnMeta ? { bbgn: bbgnMeta } : {}),
+    hdn: {
+      serial: pointer.serial || '1C26TYY',
+      invoiceNumber: pointer.invoiceNumber || '',
+      invoiceDate: pointer.invoiceDate || '',
+      updatedAt: pointer.updatedAt || updatedAt,
+      primaryRowId: pointer.primaryRowId,
+    },
+  });
+
+  const chunks = encodePayloadChunks(mergedPayload);
+  const baseRowValues = [cleanId, updatedAt, compactIndex, ...chunks];
+  const rowValues =
+    matchedRowValues.length > baseRowValues.length
+      ? [
+          ...baseRowValues,
+          ...Array<string>(matchedRowValues.length - baseRowValues.length).fill(''),
+        ]
+      : baseRowValues;
+  const writeLastCol = colIndexToLetter(rowValues.length - 1);
+  if ((storeTab.columnCount ?? 0) < baseRowValues.length) {
+    await resizeSheetGrid(
+      metadata.spreadsheetId,
+      storeTab.sheetId,
+      Math.max(storeTab.rowCount ?? matchedRowNumber, matchedRowNumber),
+      baseRowValues.length,
+      accessToken
+    );
+  }
+  await sheetsFetch(
+    `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+      formatSheetRange(storeTab.title, `A${matchedRowNumber}:${writeLastCol}${matchedRowNumber}`)
+    )}?valueInputOption=RAW`,
+    accessToken,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ values: [rowValues] }),
+    }
+  );
+  return { rowNumber: matchedRowNumber, updated: true };
+}
+
+/**
+ * Removes `__hdn` / `__hdnPointer` from a Báo giá row inside `_TitanQuoteStore`
+ * while keeping the Báo giá and any BBGN batches intact.
+ */
+export async function clearHdnFromQuoteStoreSheet(params: {
+  spreadsheetUrlOrId: string;
+  accessToken: string;
+  targetQuoteId: string;
+  targetRowNumber?: number;
+  storeSheetTitle?: string;
+}): Promise<{ updated: boolean }> {
+  const { spreadsheetUrlOrId, accessToken, targetQuoteId, targetRowNumber, storeSheetTitle } = params;
+  const cleanId = targetQuoteId.startsWith('lookup-')
+    ? targetQuoteId.slice('lookup-'.length)
+    : targetQuoteId;
+  const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
+  const effectiveStoreTitle = (storeSheetTitle || '').trim() || HISTORY_STORE_SHEET_TITLE;
+  const normTarget = effectiveStoreTitle.normalize('NFC').toLocaleLowerCase('vi');
+  const storeTab = metadata.allTabs.find(
+    (t) => t.title.trim().normalize('NFC').toLocaleLowerCase('vi') === normTarget
+  );
+  if (!storeTab) return { updated: false };
+
+  interface RawValues {
+    values?: string[][];
+  }
+  const readLastCol = colIndexToLetter(Math.max(3, (storeTab.columnCount ?? 6) - 1));
+  let matchedRowNumber: number | null = null;
+  let matchedRowValues: string[] | null = null;
+
+  if (targetRowNumber && targetRowNumber >= 2) {
+    const rowRes = await sheetsFetch<RawValues>(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+        formatSheetRange(storeTab.title, `A${targetRowNumber}:${readLastCol}${targetRowNumber}`)
+      )}`,
+      accessToken
+    );
+    const row = rowRes.values?.[0];
+    if (row && (row[0] ?? '').trim() === cleanId) {
+      matchedRowNumber = targetRowNumber;
+      matchedRowValues = row;
+    }
+  }
+  if (matchedRowNumber === null) {
+    const idRes = await sheetsFetch<RawValues>(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+        formatSheetRange(storeTab.title, 'A:A')
+      )}`,
+      accessToken
+    );
+    const idRows = idRes.values ?? [];
+    for (let i = 1; i < idRows.length; i++) {
+      if ((idRows[i]?.[0] ?? '').trim() === cleanId) {
+        matchedRowNumber = i + 1;
+        break;
+      }
+    }
+    if (matchedRowNumber !== null) {
+      const rowRes = await sheetsFetch<RawValues>(
+        `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+          formatSheetRange(storeTab.title, `A${matchedRowNumber}:${readLastCol}${matchedRowNumber}`)
+        )}`,
+        accessToken
+      );
+      matchedRowValues = rowRes.values?.[0] ?? null;
+    }
+  }
+  if (matchedRowNumber === null || !matchedRowValues) return { updated: false };
+
+  const indexParts = (matchedRowValues[2] ?? '').split('|');
+  const decoded = decodeStoreRowChunks(matchedRowValues.slice(3));
+  if (!decoded.hdnDraft && !decoded.hdnPointer && indexParts[13] !== '1') {
+    return { updated: false };
+  }
+  const latestBbgn = decoded.bbgnDrafts[decoded.bbgnDrafts.length - 1] ?? decoded.bbgnDraft;
+  const nowIso = new Date().toISOString();
+  const mergedPayload = decoded.isStandaloneBbgn && latestBbgn
+    ? {
+        items: latestBbgn.items,
+        __bbgn: latestBbgn,
+        __bbgns: decoded.bbgnDrafts.length > 0 ? decoded.bbgnDrafts : [latestBbgn],
+        ...(decoded.bbgnCompleted !== null ? { __bbgnCompleted: decoded.bbgnCompleted } : {}),
+        __standaloneBbgn: true,
+      }
+    : decoded.quoteDraft
+      ? {
+          ...decoded.quoteDraft,
+          ...(latestBbgn
+            ? {
+                __bbgn: latestBbgn,
+                __bbgns: decoded.bbgnDrafts.length > 0 ? decoded.bbgnDrafts : [latestBbgn],
+                __bbgnCompleted: decoded.bbgnCompleted ?? true,
+              }
+            : {}),
+        }
+      : { items: [] };
+
+  const hasBbgnMeta =
+    Boolean((indexParts[5] ?? '').trim()) ||
+    Boolean((indexParts[6] ?? '').trim()) ||
+    Boolean(latestBbgn);
+  const bbgnMeta =
+    hasBbgnMeta && latestBbgn
+      ? {
+          bbgnNumber: (indexParts[5] ?? latestBbgn.bbgnNumber).trim(),
+          bbgnDate: (indexParts[6] ?? latestBbgn.bbgnDate).trim(),
+          hideUnitPrice: indexParts[7] === '1',
+          itemCount: Number.parseInt(indexParts[8] ?? '', 10) || latestBbgn.items.length,
+          totalAmount: Number.parseFloat(indexParts[9] ?? '') || 0,
+          updatedAt: (indexParts[10] ?? nowIso).trim(),
+          count:
+            Number.parseInt(indexParts[11] ?? '', 10) || Math.max(1, decoded.bbgnDrafts.length),
+          completed: decoded.bbgnCompleted ?? (indexParts[12] === '0' ? false : true),
+        }
+      : undefined;
+
+  const compactIndex = buildCompactStoreIndex({
+    quoteNumber: (indexParts[0] ?? '').trim(),
+    quoteDate: (indexParts[1] ?? '').trim(),
+    customerTaxCode: (indexParts[2] ?? '').trim(),
+    customerName: (indexParts[3] ?? '').trim(),
+    totalAmount: Number.parseFloat(indexParts[4] ?? '') || 0,
+    ...(bbgnMeta ? { bbgn: bbgnMeta } : {}),
+  });
+
+  const chunks = encodePayloadChunks(mergedPayload);
+  const baseRowValues = [cleanId, matchedRowValues[1] ?? nowIso, compactIndex, ...chunks];
+  const rowValues =
+    matchedRowValues.length > baseRowValues.length
+      ? [
+          ...baseRowValues,
+          ...Array<string>(matchedRowValues.length - baseRowValues.length).fill(''),
+        ]
+      : baseRowValues;
+  const writeLastCol = colIndexToLetter(rowValues.length - 1);
+  await sheetsFetch(
+    `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+      formatSheetRange(storeTab.title, `A${matchedRowNumber}:${writeLastCol}${matchedRowNumber}`)
+    )}?valueInputOption=RAW`,
+    accessToken,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ values: [rowValues] }),
+    }
+  );
+  return { updated: true };
+}
+
+/**
+ * Stores a standalone HĐN (not linked to any Báo giá) directly inside `_TitanQuoteStore`
+ * as an `hdn|...` row — no separate sheet tab required!
+ */
+export async function upsertStandaloneHdnToQuoteStoreSheet(params: {
+  spreadsheetUrlOrId: string;
+  accessToken: string;
+  record: ArchivedHdn;
+  expectedUpdatedAt?: string;
+  allowOverwriteNewer?: boolean;
+  storeSheetTitle?: string;
+}): Promise<{ rowNumber: number; mode: 'created' | 'updated' }> {
+  const {
+    spreadsheetUrlOrId,
+    accessToken,
+    record,
+    expectedUpdatedAt,
+    allowOverwriteNewer,
+    storeSheetTitle,
+  } = params;
+  if (!record.draft) {
+    throw new Error('Thiếu dữ liệu chi tiết hóa đơn nháp để lưu.');
+  }
+  const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
+  const hdnForStorage = dedupeHdnDraftForStorage(record.draft);
+  const payload = {
+    items: hdnForStorage.items,
+    __hdn: hdnForStorage,
+    __standaloneHdn: true,
+  };
+  const chunks = encodePayloadChunks(payload);
+  const neededCols = 3 + chunks.length;
+  const effectiveStoreTitle = (storeSheetTitle || '').trim() || HISTORY_STORE_SHEET_TITLE;
+  const tab = await ensureSheetTabExists(
+    metadata.spreadsheetId,
+    accessToken,
+    effectiveStoreTitle,
+    [...metadata.allTabs],
+    2,
+    Math.max(4, neededCols)
+  );
+  if (tab.created) {
+    await sheetsFetch(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+        formatSheetRange(tab.title, 'A1:D1')
+      )}?valueInputOption=RAW`,
+      accessToken,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ values: [HISTORY_STORE_HEADERS] }),
+      }
+    );
+  }
+
+  interface RawValues {
+    values?: string[][];
+  }
+  let matchedRow: number | null = null;
+  let existingCellCount = 0;
+  if (!tab.created) {
+    const idRes = await sheetsFetch<RawValues>(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+        formatSheetRange(tab.title, 'A:A')
+      )}`,
+      accessToken
+    );
+    const idRows = idRes.values ?? [];
+    for (let i = 1; i < idRows.length; i++) {
+      if ((idRows[i]?.[0] ?? '').trim() === record.id) {
+        matchedRow = i + 1;
+        break;
+      }
+    }
+    if (matchedRow !== null) {
+      const readLastCol = colIndexToLetter(Math.max(3, (tab.columnCount ?? 6) - 1));
+      const rowRes = await sheetsFetch<RawValues>(
+        `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+          formatSheetRange(tab.title, `A${matchedRow}:${readLastCol}${matchedRow}`)
+        )}`,
+        accessToken
+      );
+      const existingRow = rowRes.values?.[0] ?? [];
+      existingCellCount = existingRow.length;
+      const remoteUpdatedAt = (existingRow[1] ?? '').trim();
+      const isNewerOnSheet = Boolean(
+        expectedUpdatedAt &&
+          remoteUpdatedAt &&
+          remoteUpdatedAt !== expectedUpdatedAt &&
+          remoteUpdatedAt > expectedUpdatedAt
+      );
+      if (isNewerOnSheet && !allowOverwriteNewer) {
+        throw new SheetConflictError(
+          `Hóa đơn nháp này vừa được cập nhật mới hơn trên Google Sheet (${remoteUpdatedAt}) từ một tab hoặc thiết bị khác.`,
+          remoteUpdatedAt
+        );
+      }
+    }
+  }
+
+  const compactIndex = buildCompactStoreIndex({
+    quoteNumber: record.invoiceNumber || record.serial || 'HDN',
+    quoteDate: record.invoiceDate || '',
+    customerTaxCode: record.customerTaxCode || '',
+    customerName: record.customerName || '',
+    totalAmount: record.totalAmount || 0,
+    hdn: {
+      serial: record.serial || '1C26TYY',
+      invoiceNumber: record.invoiceNumber || '',
+      invoiceDate: record.invoiceDate || '',
+      updatedAt: record.updatedAt,
+    },
+  });
+
+  const baseRowValues = [record.id, record.updatedAt, compactIndex, ...chunks];
+  if (matchedRow !== null) {
+    const rowValues =
+      existingCellCount > baseRowValues.length
+        ? [
+            ...baseRowValues,
+            ...Array<string>(existingCellCount - baseRowValues.length).fill(''),
+          ]
+        : baseRowValues;
+    if ((tab.columnCount ?? 0) < baseRowValues.length) {
+      await resizeSheetGrid(
+        metadata.spreadsheetId,
+        tab.sheetId,
+        Math.max(tab.rowCount ?? matchedRow, matchedRow),
+        baseRowValues.length,
+        accessToken
+      );
+    }
+    const writeLastCol = colIndexToLetter(rowValues.length - 1);
+    await sheetsFetch(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+        formatSheetRange(tab.title, `A${matchedRow}:${writeLastCol}${matchedRow}`)
+      )}?valueInputOption=RAW`,
+      accessToken,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ values: [rowValues] }),
+      }
+    );
+    return { rowNumber: matchedRow, mode: 'updated' };
+  }
+
+  if ((tab.columnCount ?? 0) < baseRowValues.length) {
+    await resizeSheetGrid(
+      metadata.spreadsheetId,
+      tab.sheetId,
+      Math.max(tab.rowCount ?? 2, 2),
+      baseRowValues.length,
+      accessToken
+    );
+  }
+  const appendRes = await sheetsFetch<{ updates?: { updatedRange?: string } }>(
+    `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+      formatSheetRange(tab.title, 'A:D')
+    )}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({ values: [baseRowValues] }),
+    }
+  );
+  const match = /!A(\d+)/.exec(appendRes.updates?.updatedRange ?? '');
+  return { rowNumber: match?.[1] ? Number(match[1]) : 2, mode: 'created' };
+}
+
+export async function deleteStandaloneHdnFromQuoteStoreSheet(
+  spreadsheetUrlOrId: string,
+  accessToken: string,
+  targetId: string,
+  storeSheetTitle?: string
+): Promise<{ deleted: boolean }> {
+  const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
+  const effectiveStoreTitle = (storeSheetTitle || '').trim() || HISTORY_STORE_SHEET_TITLE;
+  const normTarget = effectiveStoreTitle.normalize('NFC').toLocaleLowerCase('vi');
+  const tab = metadata.allTabs.find(
+    (t) => t.title.trim().normalize('NFC').toLocaleLowerCase('vi') === normTarget
+  );
+  if (!tab) return { deleted: false };
+
+  interface RawValues {
+    values?: string[][];
+  }
+  const idRes = await sheetsFetch<RawValues>(
+    `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+      formatSheetRange(tab.title, 'A:A')
+    )}`,
+    accessToken
+  );
+  const rows = idRes.values ?? [];
+  let matchedRow: number | null = null;
+  for (let i = 1; i < rows.length; i++) {
+    if ((rows[i]?.[0] ?? '').trim() === targetId) {
+      matchedRow = i + 1;
+      break;
+    }
+  }
+  if (matchedRow === null) return { deleted: false };
+
+  await sheetsFetch(`${SHEETS_API_BASE}/${metadata.spreadsheetId}:batchUpdate`, accessToken, {
+    method: 'POST',
+    body: JSON.stringify({
+      requests: [
+        {
+          deleteDimension: {
+            range: {
+              sheetId: tab.sheetId,
+              dimension: 'ROWS',
+              startIndex: matchedRow - 1,
+              endIndex: matchedRow,
+            },
+          },
+        },
+      ],
+    }),
+  });
+  return { deleted: true };
+}
+
+/**
+ * Fetches ALL full quotation drafts (skipping standalone BBGN/HĐN rows) from a
+ * single `_DSĐơnHàng` / `_TitanQuoteStore` tab in one fast read call.
+ */
+export async function fetchAllQuoteDraftsFromStoreSheet(
+  spreadsheetUrlOrId: string,
+  accessToken: string,
+  storeSheetTitle?: string
+): Promise<Array<{ id: string; updatedAt: string; draft: QuotationDraft }>> {
+  const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
+  const targetTitle = (storeSheetTitle || '').trim() || HISTORY_STORE_SHEET_TITLE;
+  const normTarget = targetTitle.normalize('NFC').toLocaleLowerCase('vi');
+  const tab = metadata.allTabs.find(
+    (t) => t.title.trim().normalize('NFC').toLocaleLowerCase('vi') === normTarget
+  );
+  if (!tab) return [];
+
+  const maxCol = colIndexToLetter(Math.max(3, (tab.columnCount ?? 10) - 1));
+  const res = await sheetsFetch<{ values?: string[][] }>(
+    `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+      formatSheetRange(tab.title, `A1:${maxCol}${Math.max(1, tab.rowCount ?? 100)}`)
+    )}`,
+    accessToken
+  );
+  const rows = res.values ?? [];
+  const out: Array<{ id: string; updatedAt: string; draft: QuotationDraft }> = [];
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row) continue;
+    const id = (row[0] ?? '').trim();
+    if (!id || id.startsWith('bbgn|') || id.startsWith('hdn|')) continue;
+    const updatedAt = (row[1] ?? '').trim();
+    const payloadCells = row.slice(3);
+    if (payloadCells.length === 0) continue;
+    const decoded = decodeStoreRowChunks(payloadCells);
+    if (decoded.isStandaloneBbgn || decoded.isStandaloneHdn || !decoded.quoteDraft) continue;
+    out.push({ id, updatedAt, draft: decoded.quoteDraft });
+  }
+  return out;
+}
+
+/**
+ * Rebuilds a single compact `_DSHạngMục` tab from a list of quotations (1 row per quote,
+ * chunking automatically if a single quote exceeds 40,000 characters).
+ */
+export async function syncAllQuotesToCompactItemsSheet(params: {
+  spreadsheetUrlOrId: string;
+  accessToken: string;
+  targetTabTitle: string;
+  quotes: Array<{
+    quoteKey: string;
+    updatedAt?: string;
+    rows: Array<Omit<QuotationHistoryRecord, 'id' | 'rowNumber'>>;
+  }>;
+}): Promise<{
+  metadata: SheetMetadata;
+  quoteCount: number;
+  itemCount: number;
+  rowCount: number;
+  payloadBytes: number;
+}> {
+  const metadata = await getSpreadsheetMetadata(
+    params.spreadsheetUrlOrId,
+    params.accessToken,
+    params.targetTabTitle,
+    { skipCache: true }
+  );
+  const allTabs = [...metadata.allTabs];
+  const targetTitle = params.targetTabTitle.trim();
+  const tab = await ensureSheetTabExists(
+    metadata.spreadsheetId,
+    params.accessToken,
+    targetTitle,
+    allTabs,
+    Math.max(2, params.quotes.length + 1),
+    3
+  );
+
+  const nowIso = new Date().toISOString();
+  const allValues: Array<[string, string, string]> = [
+    [COMPACT_ITEMS_HEADERS[0], COMPACT_ITEMS_HEADERS[1], COMPACT_ITEMS_HEADERS[2]],
+  ];
+  let quoteCount = 0;
+  let itemCount = 0;
+  let payloadBytes = 0;
+  const seenKeys = new Set<string>();
+
+  for (const q of params.quotes) {
+    if (q.rows.length === 0) continue;
+    const first = q.rows[0]!;
+    const qKey =
+      q.quoteKey.trim() ||
+      makeQuoteIdentityKey(first.quoteDate, first.quoteNumber) ||
+      `quote:${quoteCount + 1}`;
+    if (seenKeys.has(qKey)) continue;
+    seenKeys.add(qKey);
+
+    const encodedRows = buildCompactRowsForQuote(qKey, q.updatedAt || nowIso, q.rows);
+    if (encodedRows.length === 0) continue;
+    quoteCount += 1;
+    itemCount += q.rows.length;
+    for (const er of encodedRows) {
+      allValues.push(er);
+      payloadBytes += er[2].length;
+    }
+  }
+
+  // Clear existing sheet content before writing clean compact rows
+  await sheetsFetch(
+    `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+      formatSheetRange(tab.title, 'A:Z')
+    )}:clear`,
+    params.accessToken,
+    { method: 'POST', body: '{}' }
+  );
+
+  if (allValues.length > (tab.rowCount ?? 0) || (tab.columnCount ?? 0) < 3) {
+    await resizeSheetGrid(
+      metadata.spreadsheetId,
+      tab.sheetId,
+      Math.max(allValues.length, tab.rowCount ?? 2),
+      Math.max(3, tab.columnCount ?? 3),
+      params.accessToken
+    );
+  }
+
+  const WRITE_BATCH = 500;
+  for (let start = 0; start < allValues.length; start += WRITE_BATCH) {
+    const chunk = allValues.slice(start, start + WRITE_BATCH);
+    const startRow = start + 1;
+    const endRow = start + chunk.length;
+    await sheetsFetch(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+        formatSheetRange(tab.title, `A${startRow}:C${endRow}`)
+      )}?valueInputOption=RAW`,
+      params.accessToken,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ values: chunk }),
+      }
+    );
+  }
+
+  invalidateSpreadsheetMetadataCache(params.spreadsheetUrlOrId);
+  const refreshedMeta = await getSpreadsheetMetadata(
+    params.spreadsheetUrlOrId,
+    params.accessToken,
+    tab.title,
+    { skipCache: true }
+  );
+  return {
+    metadata: refreshedMeta,
+    quoteCount,
+    itemCount,
+    rowCount: allValues.length - 1,
+    payloadBytes,
+  };
+}
+
+export const ACTIVE_LOCKS_SHEET_TITLE = '_ActiveLocks';
+export const ACTIVE_LOCKS_HEADERS = [
+  'lock_key',
+  'tab_kind',
+  'doc_label',
+  'user_email',
+  'device_id',
+  'device_label',
+  'updated_at',
+  'expires_at',
+] as const;
+
+export const ACTIVE_LOCK_TTL_MS = 90_000;
+
+export interface ActiveDocLock {
+  lockKey: string;
+  tabKind: 'quotation' | 'bbgn' | 'hdn';
+  docLabel: string;
+  userEmail: string;
+  deviceId: string;
+  deviceLabel: string;
+  updatedAt: string;
+  expiresAt: string;
+}
+
+function parseActiveLockRow(row: string[]): ActiveDocLock | null {
+  const lockKey = (row[0] ?? '').trim();
+  const deviceId = (row[4] ?? '').trim();
+  const expiresAt = (row[7] ?? '').trim();
+  if (!lockKey || !deviceId || !expiresAt) return null;
+  const rawKind = (row[1] ?? '').trim();
+  const tabKind: ActiveDocLock['tabKind'] =
+    rawKind === 'bbgn' ? 'bbgn' : rawKind === 'hdn' ? 'hdn' : 'quotation';
+  return {
+    lockKey,
+    tabKind,
+    docLabel: (row[2] ?? '').trim(),
+    userEmail: (row[3] ?? '').trim(),
+    deviceId,
+    deviceLabel: (row[5] ?? '').trim(),
+    updatedAt: (row[6] ?? '').trim(),
+    expiresAt,
+  };
+}
+
+/**
+ * Heartbeats this browser tab's lock inside `_ActiveLocks` (auto-creating the tab if needed),
+ * prunes expired locks, and returns any OTHER active device/tab locks matching `lockKey`.
+ */
+export async function syncActiveDocLock(params: {
+  spreadsheetUrlOrId: string;
+  accessToken: string;
+  deviceId: string;
+  deviceLabel: string;
+  userEmail: string;
+  currentLock: {
+    lockKey: string;
+    tabKind: 'quotation' | 'bbgn' | 'hdn';
+    docLabel: string;
+  } | null;
+}): Promise<{ conflicts: ActiveDocLock[] }> {
+  const { spreadsheetUrlOrId, accessToken, deviceId, deviceLabel, userEmail, currentLock } = params;
+  const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
+  const allTabs = [...metadata.allTabs];
+  const normTarget = ACTIVE_LOCKS_SHEET_TITLE.toLocaleLowerCase('vi');
+  let tab = allTabs.find((t) => t.title.trim().toLocaleLowerCase('vi') === normTarget);
+
+  if (!tab) {
+    if (!currentLock) return { conflicts: [] };
+    tab = await ensureSheetTabExists(
+      metadata.spreadsheetId,
+      accessToken,
+      ACTIVE_LOCKS_SHEET_TITLE,
+      allTabs,
+      20,
+      ACTIVE_LOCKS_HEADERS.length
+    );
+  }
+
+  const readRange = formatSheetRange(tab.title, `A1:H${Math.max(20, tab.rowCount ?? 20)}`);
+  const readRes = await sheetsFetch<{ values?: string[][] }>(
+    `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(readRange)}`,
+    accessToken
+  );
+  const existingRows = readRes.values ?? [];
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const expiresIso = new Date(nowMs + ACTIVE_LOCK_TTL_MS).toISOString();
+
+  const activeOthers: ActiveDocLock[] = [];
+  let hadExpiredOrOwn = false;
+
+  for (let i = 1; i < existingRows.length; i++) {
+    const parsed = parseActiveLockRow(existingRows[i] ?? []);
+    if (!parsed) continue;
+    const expMs = Date.parse(parsed.expiresAt);
+    if (!Number.isFinite(expMs) || expMs <= nowMs) {
+      hadExpiredOrOwn = true;
+      continue;
+    }
+    if (parsed.deviceId === deviceId) {
+      hadExpiredOrOwn = true;
+      continue;
+    }
+    activeOthers.push(parsed);
+  }
+
+  const conflicts = currentLock
+    ? activeOthers.filter((l) => l.lockKey === currentLock.lockKey)
+    : [];
+
+  // Only write when holding a lock or cleaning up expired/previous own lock rows
+  if (currentLock || hadExpiredOrOwn) {
+    const nextRows: string[][] = [
+      [...ACTIVE_LOCKS_HEADERS],
+      ...activeOthers.map((l) => [
+        l.lockKey,
+        l.tabKind,
+        l.docLabel,
+        l.userEmail,
+        l.deviceId,
+        l.deviceLabel,
+        l.updatedAt,
+        l.expiresAt,
+      ]),
+    ];
+    if (currentLock) {
+      nextRows.push([
+        currentLock.lockKey,
+        currentLock.tabKind,
+        currentLock.docLabel,
+        userEmail,
+        deviceId,
+        deviceLabel,
+        nowIso,
+        expiresIso,
+      ]);
+    }
+    // Pad with empty rows to erase removed trailing entries cleanly without an extra clear call
+    const clearDownTo = Math.max(nextRows.length, existingRows.length);
+    const paddedRows = [...nextRows];
+    while (paddedRows.length < clearDownTo) {
+      paddedRows.push(['', '', '', '', '', '', '', '']);
+    }
+    if (paddedRows.length > (tab.rowCount ?? 0) || (tab.columnCount ?? 0) < ACTIVE_LOCKS_HEADERS.length) {
+      await resizeSheetGrid(
+        metadata.spreadsheetId,
+        tab.sheetId,
+        Math.max(paddedRows.length, 20),
+        Math.max(ACTIVE_LOCKS_HEADERS.length, tab.columnCount ?? ACTIVE_LOCKS_HEADERS.length),
+        accessToken
+      );
+    }
+    const writeRange = formatSheetRange(tab.title, `A1:H${paddedRows.length}`);
+    await sheetsFetch(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+        writeRange
+      )}?valueInputOption=RAW`,
+      accessToken,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ values: paddedRows }),
+      }
+    );
+  }
+
+  return { conflicts };
+}
+
+/**
+ * Best-effort release of this browser tab's lock inside `_ActiveLocks`.
+ */
+export async function releaseActiveDocLock(params: {
+  spreadsheetUrlOrId: string;
+  accessToken: string;
+  deviceId: string;
+}): Promise<void> {
+  try {
+    await syncActiveDocLock({
+      spreadsheetUrlOrId: params.spreadsheetUrlOrId,
+      accessToken: params.accessToken,
+      deviceId: params.deviceId,
+      deviceLabel: '',
+      userEmail: '',
+      currentLock: null,
+    });
+  } catch {
+    // Non-fatal: lock expires automatically after ACTIVE_LOCK_TTL_MS
+  }
+}

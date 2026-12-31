@@ -2,23 +2,36 @@ import {
   AlertCircle,
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
   Copy,
   ExternalLink,
-  Eye,
+  FilePlus2,
   FolderOpen,
   History,
   Info,
   Loader2,
+  ReceiptText,
   RefreshCw,
   Save,
   Search,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SheetMetadata } from '../../services/googleSheets';
-import { MAX_LOCAL_ARCHIVED_QUOTES, normalizeSearchText } from '../../services/taxLookup';
+import {
+  type BrowserStorageUsage,
+  getBrowserStorageUsage,
+  MAX_LOCAL_ARCHIVED_QUOTES,
+  normalizeSearchText,
+} from '../../services/taxLookup';
 import type {
+  ArchivedBbgn,
+  ArchivedHdn,
   ArchivedQuotation,
+  BbgnDraft,
+  HdnDraft,
   QuotationDefaults,
   QuotationDraft,
   QuotationHistoryRecord,
@@ -26,14 +39,15 @@ import type {
   SavedCustomer,
   SellerProfile,
 } from '../../types/business';
-import { getDefaultDensityForGrade } from '../../utils/materialCatalog';
+import { getDefaultDensityForGrade, parseDecimalInput } from '../../utils/materialCatalog';
 import { formatIsoToday, formatVnd, isSameTaxCode } from '../../utils/vietnameseMoney';
+import { BbgnQuoteBatchesModal } from '../bbgn/BbgnQuoteBatchesModal';
 import { GoogleSignInButton } from '../GoogleSignInButton';
+import { HistoryHdnPreviewModal } from '../hdn/HistoryHdnPreviewModal';
 import { HistoryQuotePreviewModal } from './HistoryQuotePreviewModal';
 import {
   computeLineAmounts,
   groupQuotationHistory,
-  parseCustomerContactAndPhone,
   parseVatLabel,
   parseViDateToIso,
   type GroupedQuotationHistory,
@@ -76,6 +90,11 @@ interface QuotationHistoryModalProps {
   historyLookupError: string | null;
   onSaveHistoryLookupSheetUrl: (url: string) => void;
   onRefreshHistoryStore: () => void;
+  quotationMainTab?: string;
+  quotationSecondaryTab?: string;
+  historyMainTab?: string;
+  historySecondaryTab?: string;
+  onOpenSyncSettings?: () => void;
   archivedQuotes: ArchivedQuotation[];
   history: QuotationHistoryRecord[];
   onClose: () => void;
@@ -84,6 +103,32 @@ interface QuotationHistoryModalProps {
   onDuplicateArchived: (archived: ArchivedQuotation) => void;
   onReopenArchived: (archived: ArchivedQuotation) => void;
   onEnsureArchivedLoaded: (archived: ArchivedQuotation) => Promise<ArchivedQuotation | null>;
+  savedBbgns?: ArchivedBbgn[];
+  onCreateBbgnFromArchived?: (
+    archived: ArchivedQuotation,
+    sourceQuoteKey: string,
+    existingBatches?: BbgnDraft[]
+  ) => void;
+  onCreateBbgnFromHistoryGroup?: (
+    group: GroupedQuotationHistory,
+    sourceQuoteKey: string,
+    existingBatches?: BbgnDraft[]
+  ) => void;
+  onOpenSavedBbgn?: (record: ArchivedBbgn, mode: 'reopen' | 'duplicate') => Promise<void> | void;
+  onDeleteBbgnBatch?: (record: ArchivedBbgn) => Promise<void> | void;
+  onToggleQuoteBbgnCompleted?: (
+    archived: ArchivedQuotation,
+    completed: boolean
+  ) => Promise<void> | void;
+  onCreateHdnFromArchived?: (archived: ArchivedQuotation, sourceQuoteKey: string) => void;
+  onCreateHdnFromHistoryGroup?: (group: GroupedQuotationHistory, sourceQuoteKey: string) => void;
+  savedHdns?: ArchivedHdn[];
+  onOpenLinkedHdn?: (
+    archived: ArchivedQuotation | null,
+    linkedHdn: ArchivedHdn | null,
+    sourceQuoteKey: string
+  ) => Promise<void> | void;
+  onDeleteSavedHdn?: (id: string) => Promise<void> | void;
 }
 
 type MergedEntry =
@@ -134,6 +179,11 @@ function normalizeDateToSort(raw: string): string {
   return '';
 }
 
+function formatStorageSize(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${Math.max(0, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2).replace('.', ',')} MB`;
+}
+
 export function QuotationHistoryModal({
   open,
   initialTab = 'save',
@@ -142,7 +192,7 @@ export function QuotationHistoryModal({
   onGoogleLogin,
   draft,
   seller,
-  quotationDefaults,
+  quotationDefaults: _quotationDefaults,
   customers,
   quotationSheetUrl,
   quotationSheetMeta,
@@ -168,6 +218,11 @@ export function QuotationHistoryModal({
   historyLookupError,
   onSaveHistoryLookupSheetUrl,
   onRefreshHistoryStore,
+  quotationMainTab = '',
+  quotationSecondaryTab = '',
+  historyMainTab = '',
+  historySecondaryTab = '',
+  onOpenSyncSettings,
   archivedQuotes,
   history,
   onClose,
@@ -176,6 +231,17 @@ export function QuotationHistoryModal({
   onDuplicateArchived,
   onReopenArchived,
   onEnsureArchivedLoaded,
+  savedBbgns = [],
+  onCreateBbgnFromArchived,
+  onCreateBbgnFromHistoryGroup,
+  onOpenSavedBbgn,
+  onDeleteBbgnBatch,
+  onToggleQuoteBbgnCompleted,
+  onCreateHdnFromArchived,
+  onCreateHdnFromHistoryGroup,
+  savedHdns = [],
+  onOpenLinkedHdn,
+  onDeleteSavedHdn,
 }: QuotationHistoryModalProps) {
   const [activeTab, setActiveTab] = useState<QuoteStorageModalTab>(initialTab);
   const [saveLinkInput, setSaveLinkInput] = useState(quotationSheetUrl);
@@ -186,6 +252,8 @@ export function QuotationHistoryModal({
   const [isEditingSaveLookupLink, setIsEditingSaveLookupLink] = useState(false);
   const [isEditingHistoryLink, setIsEditingHistoryLink] = useState(false);
   const [isEditingHistoryLookupLink, setIsEditingHistoryLookupLink] = useState(false);
+  const [saveLinksExpanded, setSaveLinksExpanded] = useState(false);
+  const [historyLinksExpanded, setHistoryLinksExpanded] = useState(false);
   const [linkFeedback, setLinkFeedback] = useState<{
     tab: QuoteStorageModalTab;
     slot: 'primary' | 'lookup';
@@ -196,8 +264,263 @@ export function QuotationHistoryModal({
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [visibleCount, setVisibleCount] = useState(HISTORY_PAGE_SIZE);
   const [previewEntry, setPreviewEntry] = useState<MergedEntry | null>(null);
+  const [batchesEntry, setBatchesEntry] = useState<MergedEntry | null>(null);
+  const [previewHdnState, setPreviewHdnState] = useState<{
+    entry: MergedEntry;
+    linkedHdn: ArchivedHdn | null;
+    sourceQuoteKey: string;
+    draft: HdnDraft;
+  } | null>(null);
   const [loadingEntryKey, setLoadingEntryKey] = useState<string | null>(null);
   const [loadEntryError, setLoadEntryError] = useState<string | null>(null);
+
+  const savedBbgnsByQuote = useMemo(() => {
+    const byArchivedId = new Map<string, ArchivedBbgn[]>();
+    const byKey = new Map<string, ArchivedBbgn[]>();
+    const byNumber = new Map<string, ArchivedBbgn[]>();
+    const push = (map: Map<string, ArchivedBbgn[]>, key: string, rec: ArchivedBbgn) => {
+      if (!key) return;
+      const list = map.get(key) ?? [];
+      if (!list.some((x) => x.id === rec.id)) list.push(rec);
+      map.set(key, list);
+    };
+    for (const rec of savedBbgns) {
+      const archId = (rec.sourceArchivedId ?? rec.draft?.sourceArchivedId ?? '').trim();
+      push(byArchivedId, archId, rec);
+      const srcKey = (rec.sourceQuoteKey ?? rec.draft?.sourceQuoteKey ?? '').trim();
+      push(byKey, srcKey, rec);
+      const srcNum = (rec.sourceQuoteNumber ?? rec.draft?.sourceQuoteNumber ?? '')
+        .trim()
+        .toLocaleUpperCase('vi');
+      push(byNumber, srcNum, rec);
+    }
+    return { byArchivedId, byKey, byNumber };
+  }, [savedBbgns]);
+
+  function getEntrySourceQuoteKey(entry: MergedEntry): string {
+    return `${entry.quoteDateSort}||${entry.quoteNumber.trim().toLocaleUpperCase('vi')}`;
+  }
+
+  function getBbgnStateForEntry(entry: MergedEntry): {
+    batches: ArchivedBbgn[];
+    count: number;
+    status: 'none' | 'partial' | 'completed';
+  } {
+    const collect = new Map<string, ArchivedBbgn>();
+    if (entry.kind === 'archived') {
+      const rawId = entry.archived.id.startsWith('lookup-')
+        ? entry.archived.id.slice('lookup-'.length)
+        : entry.archived.id;
+      for (const r of savedBbgnsByQuote.byArchivedId.get(entry.archived.id) ?? []) {
+        collect.set(r.id, r);
+      }
+      for (const r of savedBbgnsByQuote.byArchivedId.get(rawId) ?? []) {
+        collect.set(r.id, r);
+      }
+    }
+    const sourceKey = getEntrySourceQuoteKey(entry);
+    for (const r of savedBbgnsByQuote.byKey.get(sourceKey) ?? []) {
+      collect.set(r.id, r);
+    }
+    const normCode = entry.quoteNumber.trim().toLocaleUpperCase('vi');
+    if (normCode) {
+      for (const r of savedBbgnsByQuote.byNumber.get(normCode) ?? []) {
+        collect.set(r.id, r);
+      }
+    }
+    const batches = [...collect.values()].sort(
+      (a, b) => (a.batchNumber ?? 0) - (b.batchNumber ?? 0)
+    );
+    const hasArchiveMeta = entry.kind === 'archived' && Boolean(entry.archived.hasBbgn);
+    const count = hasArchiveMeta
+      ? Math.max(entry.archived.bbgnCount ?? 1, batches.length)
+      : batches.length;
+    if (count === 0) {
+      return { batches: [], count: 0, status: 'none' };
+    }
+    const isCompleted = hasArchiveMeta
+      ? entry.archived.bbgnCompleted !== false
+      : batches.some((b) => Boolean(b.isDeliveryComplete));
+    return { batches, count, status: isCompleted ? 'completed' : 'partial' };
+  }
+
+  async function handleBbgnAction(entry: MergedEntry) {
+    const state = getBbgnStateForEntry(entry);
+    if (state.status !== 'none') {
+      setBatchesEntry(entry);
+      return;
+    }
+    const sourceKey = getEntrySourceQuoteKey(entry);
+    if (entry.kind === 'archived') {
+      if (!onCreateBbgnFromArchived) return;
+      if (entry.archived.draft) {
+        onCreateBbgnFromArchived(entry.archived, sourceKey);
+        onClose();
+        return;
+      }
+      setLoadEntryError(null);
+      setLoadingEntryKey(entry.key);
+      try {
+        const loaded = await onEnsureArchivedLoaded(entry.archived);
+        if (loaded?.draft) {
+          onCreateBbgnFromArchived(loaded, sourceKey);
+          onClose();
+        }
+      } catch (err) {
+        setLoadEntryError(
+          err instanceof Error
+            ? err.message
+            : 'Không tải được chi tiết báo giá để lập BBGN.'
+        );
+      } finally {
+        setLoadingEntryKey(null);
+      }
+    } else if (onCreateBbgnFromHistoryGroup) {
+      onCreateBbgnFromHistoryGroup(entry.group, sourceKey);
+      onClose();
+    }
+  }
+
+  const savedHdnsByQuote = useMemo(() => {
+    const byArchivedId = new Map<string, ArchivedHdn>();
+    const byKey = new Map<string, ArchivedHdn>();
+    const byNumber = new Map<string, ArchivedHdn>();
+    const sorted = [...savedHdns].sort((a, b) =>
+      (b.updatedAt || '').localeCompare(a.updatedAt || '')
+    );
+    for (const rec of sorted) {
+      const registerLink = (archIdRaw?: string, keyRaw?: string, numRaw?: string) => {
+        const archId = (archIdRaw ?? '').trim();
+        if (archId && !byArchivedId.has(archId)) {
+          byArchivedId.set(archId, rec);
+          if (archId.startsWith('lookup-')) {
+            const raw = archId.slice('lookup-'.length);
+            if (!byArchivedId.has(raw)) byArchivedId.set(raw, rec);
+          }
+        }
+        const key = (keyRaw ?? '').trim();
+        if (key && !byKey.has(key)) byKey.set(key, rec);
+        const num = (numRaw ?? '').trim().toLocaleUpperCase('vi');
+        if (num && !byNumber.has(num)) byNumber.set(num, rec);
+      };
+      registerLink(
+        rec.sourceArchivedId ?? rec.draft?.sourceArchivedId,
+        rec.sourceQuoteKey ?? rec.draft?.sourceQuoteKey,
+        rec.sourceQuoteNumber ?? rec.draft?.sourceQuoteNumber
+      );
+      const multiLinks = rec.sourceQuotes ?? rec.draft?.sourceQuotes ?? [];
+      for (const link of multiLinks) {
+        registerLink(link.sourceArchivedId, link.sourceQuoteKey, link.sourceQuoteNumber);
+      }
+    }
+    return { byArchivedId, byKey, byNumber };
+  }, [savedHdns]);
+
+  function getHdnStateForEntry(entry: MergedEntry): {
+    linked: boolean;
+    record: ArchivedHdn | null;
+  } {
+    let matched: ArchivedHdn | null = null;
+    if (entry.kind === 'archived') {
+      const rawId = entry.archived.id.startsWith('lookup-')
+        ? entry.archived.id.slice('lookup-'.length)
+        : entry.archived.id;
+      matched =
+        savedHdnsByQuote.byArchivedId.get(entry.archived.id) ??
+        savedHdnsByQuote.byArchivedId.get(rawId) ??
+        null;
+    }
+    const sourceKey = getEntrySourceQuoteKey(entry);
+    if (!matched && sourceKey) {
+      matched = savedHdnsByQuote.byKey.get(sourceKey) ?? null;
+    }
+    const normCode = entry.quoteNumber.trim().toLocaleUpperCase('vi');
+    if (!matched && normCode) {
+      matched = savedHdnsByQuote.byNumber.get(normCode) ?? null;
+    }
+    const hasArchiveMeta = entry.kind === 'archived' && Boolean(entry.archived.hasHdn);
+    return { linked: Boolean(matched || hasArchiveMeta), record: matched };
+  }
+
+  async function handleHdnAction(entry: MergedEntry) {
+    const sourceKey = getEntrySourceQuoteKey(entry);
+    const hdnState = getHdnStateForEntry(entry);
+    if (hdnState.linked && onOpenLinkedHdn) {
+      setLoadEntryError(null);
+      setLoadingEntryKey(entry.key);
+      try {
+        let resolvedDraft: HdnDraft | null = hdnState.record?.draft ?? null;
+        if (!resolvedDraft && entry.kind === 'archived') {
+          resolvedDraft = entry.archived.hdnDraft ?? null;
+        }
+        if (!resolvedDraft && entry.kind === 'archived') {
+          const primaryRowId = (
+            entry.archived.hdnPrimaryRowId ||
+            entry.archived.hdnPointer?.primaryRowId ||
+            hdnState.record?.primaryRowId ||
+            ''
+          ).trim();
+          const targetArch = primaryRowId
+            ? archivedQuotes.find(
+                (q) => q.id === primaryRowId || q.id === `lookup-${primaryRowId}`
+              ) ?? entry.archived
+            : entry.archived;
+          const loaded = await onEnsureArchivedLoaded(targetArch);
+          resolvedDraft = loaded?.hdnDraft ?? null;
+        }
+        if (resolvedDraft) {
+          setPreviewHdnState({
+            entry,
+            linkedHdn: hdnState.record,
+            sourceQuoteKey: sourceKey,
+            draft: resolvedDraft,
+          });
+        } else {
+          await onOpenLinkedHdn(
+            entry.kind === 'archived' ? entry.archived : null,
+            hdnState.record,
+            sourceKey
+          );
+          onClose();
+        }
+      } catch (err) {
+        setLoadEntryError(
+          err instanceof Error ? err.message : 'Không tải được hóa đơn nháp đã liên kết.'
+        );
+      } finally {
+        setLoadingEntryKey(null);
+      }
+      return;
+    }
+    if (entry.kind === 'archived') {
+      if (!onCreateHdnFromArchived) return;
+      if (entry.archived.draft) {
+        onCreateHdnFromArchived(entry.archived, sourceKey);
+        onClose();
+        return;
+      }
+      setLoadEntryError(null);
+      setLoadingEntryKey(entry.key);
+      try {
+        const loaded = await onEnsureArchivedLoaded(entry.archived);
+        if (loaded?.draft) {
+          onCreateHdnFromArchived(loaded, sourceKey);
+          onClose();
+        }
+      } catch (err) {
+        setLoadEntryError(
+          err instanceof Error
+            ? err.message
+            : 'Không tải được chi tiết báo giá để tạo HĐN.'
+        );
+      } finally {
+        setLoadingEntryKey(null);
+      }
+    } else if (onCreateHdnFromHistoryGroup) {
+      onCreateHdnFromHistoryGroup(entry.group, sourceKey);
+      onClose();
+    }
+  }
 
   const isSaveLinkConnected =
     !needsAuth && Boolean(quotationSheetUrl) && Boolean(quotationSheetMeta) && !quotationSheetError;
@@ -214,6 +537,40 @@ export function QuotationHistoryModal({
     Boolean(historyLookupMeta) &&
     !historyLookupError;
 
+  const isSaveBothConnected = isSaveLinkConnected && isSaveLookupConnected;
+  const isSaveMissingSecondary = isSaveLinkConnected && !isSaveLookupConnected;
+  const showSaveLinksContent = !isSaveLinkConnected || saveLinksExpanded;
+
+  const isHistoryBothConnected = isHistoryLinkConnected && isHistoryLookupConnected;
+  const isHistoryMissingSecondary = isHistoryLinkConnected && !isHistoryLookupConnected;
+  const showHistoryLinksContent = !isHistoryLinkConnected || historyLinksExpanded;
+
+  const hasAnyHistorySourceUrl = Boolean(
+    historyStoreSheetUrl || historyLookupSheetUrl || quotationSheetUrl || quotationLookupSheetUrl
+  );
+  const isSyncingAnyHistory =
+    isSyncingHistoryStore ||
+    isSyncingHistoryLookup ||
+    isSyncingQuotationSheet ||
+    isSyncingQuotationLookup;
+
+  const prevSaveBothConnectedRef = useRef(isSaveBothConnected);
+  const prevHistoryBothConnectedRef = useRef(isHistoryBothConnected);
+
+  useEffect(() => {
+    if (!prevSaveBothConnectedRef.current && isSaveBothConnected) {
+      setSaveLinksExpanded(false);
+    }
+    prevSaveBothConnectedRef.current = isSaveBothConnected;
+  }, [isSaveBothConnected]);
+
+  useEffect(() => {
+    if (!prevHistoryBothConnectedRef.current && isHistoryBothConnected) {
+      setHistoryLinksExpanded(false);
+    }
+    prevHistoryBothConnectedRef.current = isHistoryBothConnected;
+  }, [isHistoryBothConnected]);
+
   useEffect(() => {
     if (open) {
       setActiveTab(initialTab);
@@ -222,6 +579,8 @@ export function QuotationHistoryModal({
       setIsEditingSaveLookupLink(false);
       setIsEditingHistoryLink(false);
       setIsEditingHistoryLookupLink(false);
+      setSaveLinksExpanded(false);
+      setHistoryLinksExpanded(false);
       setPreviewEntry(null);
       setLoadingEntryKey(null);
       setLoadEntryError(null);
@@ -379,7 +738,15 @@ export function QuotationHistoryModal({
       }
     }
 
-    out.sort((a, b) => b.quoteDateSort.localeCompare(a.quoteDateSort));
+    out.sort((a, b) => {
+      const cmpDate = b.quoteDateSort.localeCompare(a.quoteDateSort);
+      if (cmpDate !== 0) return cmpDate;
+      const aUpdated = a.kind === 'archived' ? a.archived.updatedAt || '' : '';
+      const bUpdated = b.kind === 'archived' ? b.archived.updatedAt || '' : '';
+      const cmpUpdated = bUpdated.localeCompare(aUpdated);
+      if (cmpUpdated !== 0) return cmpUpdated;
+      return b.quoteNumber.localeCompare(a.quoteNumber);
+    });
     return out;
   }, [open, archivedQuotes, history, quotationSheetUrl, quotationLookupSheetUrl]);
 
@@ -393,6 +760,12 @@ export function QuotationHistoryModal({
     () => matchedEntries.slice(0, visibleCount),
     [matchedEntries, visibleCount]
   );
+
+  const [storageUsage, setStorageUsage] = useState<BrowserStorageUsage | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    setStorageUsage(getBrowserStorageUsage());
+  }, [open, archivedQuotes, history, seller.logoDataUrl, seller.stampDataUrl]);
 
   async function resolveArchivedForAction(
     entry: Extract<MergedEntry, { kind: 'archived' }>
@@ -463,10 +836,10 @@ export function QuotationHistoryModal({
     const matchedCustomer = group.customerTaxCode
       ? customers.find((c) => isSameTaxCode(c.taxCode, group.customerTaxCode))
       : undefined;
-    const parsedContact = parseCustomerContactAndPhone(matchedCustomer?.phone);
     const mappedItems: QuotationItem[] = group.items.map((rec, idx) => {
       const { vatRate, vatIncluded } = parseVatLabel(rec.vatLabel);
-      const parsedQty = Number.parseFloat(String(rec.quantity).replace(',', '.'));
+      const rawQty = String(rec.quantity ?? '').trim();
+      const parsedQty = rawQty ? parseDecimalInput(rawQty) : 1;
       const quantity = Number.isFinite(parsedQty) && parsedQty >= 0 ? parsedQty : 1;
       const defaultDensity = getDefaultDensityForGrade(rec.materialGrade);
       return {
@@ -485,38 +858,44 @@ export function QuotationHistoryModal({
         materialDensity: defaultDensity !== null ? String(defaultDensity) : '',
         supplierName: rec.supplierName ?? '',
         supplierPriceInput:
-          rec.supplierUnitPrice && rec.supplierUnitPrice > 0 ? String(rec.supplierUnitPrice) : '',
+          rec.supplierUnitPrice && rec.supplierUnitPrice > 0
+            ? String(rec.supplierUnitPrice).replace('.', ',')
+            : '',
         supplierQty: rec.supplierQty ?? '',
         supplierWeight: rec.supplierWeight ?? '',
         supplierWeightManual: Boolean(rec.supplierWeight),
-        supplierPriceMode: rec.supplierPriceMode ?? 'pcs',
+        supplierPriceMode: rec.supplierPriceMode ?? 'kg',
         supplierVatRate: vatRate,
         supplierVatIncluded: false,
         itemNote: '',
       };
     });
     return {
-      documentTitle: quotationDefaults.documentTitle,
+      documentTitle: 'BẢNG BÁO GIÁ',
       quoteNumber: group.quoteNumber,
       quoteDate: parseViDateToIso(group.quoteDate) ?? formatIsoToday(),
-      validDays: 3,
+      validDays: 0,
       vatRate: 10,
-      notes: quotationDefaults.notes,
+      highlightNotes: '',
+      notes: '',
       customerId: matchedCustomer?.id ?? null,
-      customerName: group.customerName || matchedCustomer?.companyName || '',
-      customerTaxCode: group.customerTaxCode || matchedCustomer?.taxCode || '',
-      customerAddress: matchedCustomer?.address ?? '',
-      customerContact: parsedContact.contact,
-      customerPhone: parsedContact.phone,
-      customerEmail: matchedCustomer?.email ?? '',
-      deliveryTime: quotationDefaults.deliveryTime,
-      deliveryLocation: quotationDefaults.deliveryLocation,
-      origin: quotationDefaults.origin,
-      paymentMethod: quotationDefaults.paymentMethod,
-      paymentTerm: quotationDefaults.paymentTerm,
+      customerName: group.customerName || '',
+      customerTaxCode: group.customerTaxCode || '',
+      customerAddress: '',
+      customerContact: '',
+      customerPhone: '',
+      customerEmail: '',
+      deliveryTime: '',
+      deliveryLocation: '',
+      origin: '',
+      paymentMethod: '',
+      paymentTerm: '',
+      showStamp: false,
+      signerTitle: '',
+      signerName: '',
       items: mappedItems,
     };
-  }, [previewEntry, customers, quotationDefaults]);
+  }, [previewEntry, customers]);
 
   if (!open) return null;
 
@@ -656,9 +1035,9 @@ export function QuotationHistoryModal({
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="no-print fixed inset-0 z-50 flex items-center justify-center bg-[#16232E]/45 p-4 backdrop-blur-[1px]"
+      className="no-print fixed inset-0 z-50 flex items-center justify-center bg-[#16232E]/45 p-2 sm:p-3 backdrop-blur-[1px]"
     >
-      <div className="flex max-h-[90vh] w-full max-w-3xl flex-col rounded-xl border border-[#DCE6EA] bg-white shadow-xl">
+      <div className="flex max-h-[95vh] w-full max-w-[98vw] flex-col rounded-xl border border-[#DCE6EA] bg-white shadow-xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-[#DCE6EA] px-5 py-3.5">
           <div className="flex items-center gap-2">
@@ -732,235 +1111,44 @@ export function QuotationHistoryModal({
               </div>
             )}
 
-            <div className="space-y-3">
-              {/* Primary: Save & Lookup */}
-              <form
-                onSubmit={handleSubmitSaveLink}
-                className="flex flex-col gap-2.5 rounded-lg border border-[#DCE6EA] bg-[#F6FAFB] p-4"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label
-                    htmlFor="modal-quotation-sheet-url"
-                    className="text-xs font-semibold text-[#16232E]"
-                  >
-                    Link Google Sheet Lưu và Cảnh báo trùng hạng mục:
-                    {isSaveLinkConnected && quotationSheetMeta && (
-                      <span className="ml-1.5 font-semibold text-[#0C7568]">
-                        {quotationSheetMeta.spreadsheetTitle}
-                      </span>
-                    )}
-                  </label>
-                  <div className="flex items-center gap-3">
-                    {isSaveLinkConnected && !isEditingSaveLink && (
+            {(!isSaveLinkConnected || Boolean(quotationSheetError)) && (
+              <div className="rounded-lg border border-[#DCE6EA] bg-[#F6FAFB] px-4 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-[#16232E]">
+                      <AlertTriangle className="h-4 w-4 shrink-0 text-[#B45309]" aria-hidden="true" />
+                      <span>Chưa kết nối file Dữ liệu Báo giá Hạng mục &amp; Đơn hàng</span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-[#556877]">
+                      Vui lòng kết nối link Google Sheet tại mục CÀI ĐẶT → Đồng bộ Google Sheet.
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    {onOpenSyncSettings && (
                       <button
                         type="button"
-                        onClick={() => setIsEditingSaveLink(true)}
-                        className="inline-flex h-8 items-center rounded-md border border-[#DCE6EA] bg-white px-2.5 text-xs font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] whitespace-nowrap"
+                        onClick={() => {
+                          onClose();
+                          onOpenSyncSettings();
+                        }}
+                        className="inline-flex h-8 items-center gap-1 rounded-md border border-[#0F8C7D]/35 bg-[#EBF7F5] px-2.5 text-xs font-semibold text-[#0C7568] transition-colors hover:bg-[#D9EFEA] whitespace-nowrap"
                       >
-                        Đổi link
+                        <span>Nhập link tại CÀI ĐẶT</span>
                       </button>
-                    )}
-                    {quotationSheetUrl && (
-                      <a
-                        href={quotationSheetUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-xs font-medium text-[#0F8C7D] hover:underline"
-                      >
-                        <span>Mở Sheet</span>
-                        <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                      </a>
                     )}
                   </div>
                 </div>
-
-                {(!isSaveLinkConnected || isEditingSaveLink) && (
-                  <div className="flex flex-col gap-2 sm:flex-row">
-                    <input
-                      id="modal-quotation-sheet-url"
-                      type="url"
-                      placeholder="Dán link Google Sheet dùng để lưu và kiểm tra trùng đơn..."
-                      value={saveLinkInput}
-                      onChange={(e) => setSaveLinkInput(e.target.value)}
-                      className="h-10 flex-1 rounded-md border border-[#DCE6EA] bg-white px-3 text-sm text-[#16232E] placeholder:text-[#8496A4] focus:border-[#0F8C7D] focus:outline-none"
-                    />
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="submit"
-                        disabled={isSyncingQuotationSheet}
-                        className="inline-flex h-10 items-center justify-center rounded-lg bg-[#0F8C7D] px-4 text-sm font-medium text-white transition-colors hover:bg-[#0C7568] disabled:opacity-60 whitespace-nowrap shrink-0"
-                      >
-                        {isSyncingQuotationSheet ? (
-                          <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                        ) : (
-                          'Lưu link'
-                        )}
-                      </button>
-                      {isSaveLinkConnected && isEditingSaveLink && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSaveLinkInput(quotationSheetUrl);
-                            setIsEditingSaveLink(false);
-                          }}
-                          className="inline-flex h-10 items-center justify-center rounded-lg border border-[#DCE6EA] bg-white px-3 text-xs font-medium text-[#556877] hover:bg-[#EFF5F7] whitespace-nowrap shrink-0"
-                        >
-                          Hủy
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                <p className="text-xs text-[#556877]">
-                  {isSaveLinkConnected && quotationSheetMeta
-                    ? `Đã kết nối: ${quotationSheetMeta.spreadsheetTitle} — dùng để lưu mới & kiểm tra trùng đơn.`
-                    : quotationSheetUrl
-                      ? 'Đã ghi nhớ link — đăng nhập Google để kiểm tra kết nối.'
-                      : 'Chưa liên kết bảng tính Lưu và Cảnh báo trùng hạng mục.'}
-                </p>
-
                 {quotationSheetError && (
                   <div
                     role="alert"
-                    className="flex items-start gap-2 rounded-md border border-[#F2C7C1] bg-[#FDF2F0] px-3 py-2 text-xs text-[#C93B2B]"
+                    className="mt-2 flex items-start gap-2 rounded-md border border-[#F2C7C1] bg-[#FDF2F0] px-3 py-2 text-xs text-[#C93B2B]"
                   >
                     <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                     <span className="break-words">{quotationSheetError}</span>
                   </div>
                 )}
-
-                {linkFeedback?.tab === 'save' && linkFeedback.slot === 'primary' && (
-                  <div
-                    role="status"
-                    className={`flex items-start gap-2 rounded-md px-3 py-2 text-xs ${
-                      linkFeedback.kind === 'error'
-                        ? 'border border-[#F2C7C1] bg-[#FDF2F0] text-[#C93B2B]'
-                        : linkFeedback.kind === 'success'
-                          ? 'border border-[#0F8C7D]/25 bg-[#EBF7F5] text-[#0C7568]'
-                          : 'border border-[#DCE6EA] bg-white text-[#556877]'
-                    }`}
-                  >
-                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span>{linkFeedback.text}</span>
-                  </div>
-                )}
-              </form>
-
-              {/* Secondary: Lookup only */}
-              <form
-                onSubmit={handleSubmitSaveLookupLink}
-                className="flex flex-col gap-2.5 rounded-lg border border-[#DCE6EA] bg-[#F6FAFB] p-4"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label
-                    htmlFor="modal-quotation-lookup-url"
-                    className="text-xs font-semibold text-[#16232E]"
-                  >
-                    Link Google Sheet Cảnh báo trùng hạng mục:
-                    {isSaveLookupConnected && quotationLookupMeta && (
-                      <span className="ml-1.5 font-semibold text-[#0C7568]">
-                        {quotationLookupMeta.spreadsheetTitle}
-                      </span>
-                    )}
-                  </label>
-                  <div className="flex items-center gap-3">
-                    {isSaveLookupConnected && !isEditingSaveLookupLink && (
-                      <button
-                        type="button"
-                        onClick={() => setIsEditingSaveLookupLink(true)}
-                        className="inline-flex h-8 items-center rounded-md border border-[#DCE6EA] bg-white px-2.5 text-xs font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] whitespace-nowrap"
-                      >
-                        Đổi link
-                      </button>
-                    )}
-                    {quotationLookupSheetUrl && (
-                      <a
-                        href={quotationLookupSheetUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-xs font-medium text-[#0F8C7D] hover:underline"
-                      >
-                        <span>Mở Sheet</span>
-                        <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                      </a>
-                    )}
-                  </div>
-                </div>
-
-                {(!isSaveLookupConnected || isEditingSaveLookupLink) && (
-                  <div className="flex flex-col gap-2 sm:flex-row">
-                    <input
-                      id="modal-quotation-lookup-url"
-                      type="url"
-                      placeholder="Dán link Google Sheet chỉ dùng để tra cứu / kiểm tra trùng đơn..."
-                      value={saveLookupLinkInput}
-                      onChange={(e) => setSaveLookupLinkInput(e.target.value)}
-                      className="h-10 flex-1 rounded-md border border-[#DCE6EA] bg-white px-3 text-sm text-[#16232E] placeholder:text-[#8496A4] focus:border-[#0F8C7D] focus:outline-none"
-                    />
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="submit"
-                        disabled={isSyncingQuotationLookup}
-                        className="inline-flex h-10 items-center justify-center rounded-lg bg-[#0F8C7D] px-4 text-sm font-medium text-white transition-colors hover:bg-[#0C7568] disabled:opacity-60 whitespace-nowrap shrink-0"
-                      >
-                        {isSyncingQuotationLookup ? (
-                          <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                        ) : (
-                          'Lưu link'
-                        )}
-                      </button>
-                      {isSaveLookupConnected && isEditingSaveLookupLink && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSaveLookupLinkInput(quotationLookupSheetUrl);
-                            setIsEditingSaveLookupLink(false);
-                          }}
-                          className="inline-flex h-10 items-center justify-center rounded-lg border border-[#DCE6EA] bg-white px-3 text-xs font-medium text-[#556877] hover:bg-[#EFF5F7] whitespace-nowrap shrink-0"
-                        >
-                          Hủy
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                <p className="text-xs text-[#556877]">
-                  {isSaveLookupConnected && quotationLookupMeta
-                    ? `Đã kết nối: ${quotationLookupMeta.spreadsheetTitle} — chỉ đọc để kết hợp kiểm tra trùng đơn.`
-                    : quotationLookupSheetUrl
-                      ? 'Đã ghi nhớ link — đăng nhập Google để kiểm tra kết nối.'
-                      : 'Không bắt buộc. Kết nối thêm 1 bảng tính cũ để kiểm tra trùng đơn rộng hơn.'}
-                </p>
-
-                {quotationLookupError && (
-                  <div
-                    role="alert"
-                    className="flex items-start gap-2 rounded-md border border-[#F2C7C1] bg-[#FDF2F0] px-3 py-2 text-xs text-[#C93B2B]"
-                  >
-                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span className="break-words">{quotationLookupError}</span>
-                  </div>
-                )}
-
-                {linkFeedback?.tab === 'save' && linkFeedback.slot === 'lookup' && (
-                  <div
-                    role="status"
-                    className={`flex items-start gap-2 rounded-md px-3 py-2 text-xs ${
-                      linkFeedback.kind === 'error'
-                        ? 'border border-[#F2C7C1] bg-[#FDF2F0] text-[#C93B2B]'
-                        : linkFeedback.kind === 'success'
-                          ? 'border border-[#0F8C7D]/25 bg-[#EBF7F5] text-[#0C7568]'
-                          : 'border border-[#DCE6EA] bg-white text-[#556877]'
-                    }`}
-                  >
-                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span>{linkFeedback.text}</span>
-                  </div>
-                )}
-              </form>
-            </div>
+              </div>
+            )}
 
             {/* Current Quotation Summary */}
             <div className="rounded-lg border border-[#DCE6EA] bg-white p-4">
@@ -1065,256 +1253,74 @@ export function QuotationHistoryModal({
                 </div>
               )}
 
-              {/* Primary: Save & Lookup Orders */}
-              <form onSubmit={handleSubmitHistoryLink} className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label
-                    htmlFor="modal-history-store-url"
-                    className="text-xs font-semibold text-[#16232E]"
-                  >
-                    Link Google Sheet Lưu và Tra cứu Đơn hàng:
-                    {isHistoryLinkConnected && historyStoreMeta && (
-                      <span className="ml-1.5 font-semibold text-[#0C7568]">
-                        {historyStoreMeta.spreadsheetTitle}
-                      </span>
-                    )}
-                  </label>
-                  <div className="flex items-center gap-3">
-                    {isHistoryLinkConnected && !isEditingHistoryLink && (
-                      <button
-                        type="button"
-                        onClick={() => setIsEditingHistoryLink(true)}
-                        className="inline-flex h-7 items-center rounded-md border border-[#DCE6EA] bg-white px-2.5 text-xs font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] whitespace-nowrap"
-                      >
-                        Đổi link
-                      </button>
-                    )}
-                    {(historyStoreSheetUrl || historyLookupSheetUrl) && !needsAuth && (
-                      <button
-                        type="button"
-                        disabled={isSyncingHistoryStore || isSyncingHistoryLookup}
-                        onClick={onRefreshHistoryStore}
-                        className="inline-flex items-center gap-1 text-xs font-medium text-[#556877] hover:text-[#16232E] disabled:opacity-60"
-                      >
-                        <RefreshCw
-                          className={`h-3 w-3 ${
-                            isSyncingHistoryStore || isSyncingHistoryLookup ? 'animate-spin' : ''
-                          }`}
-                          aria-hidden="true"
-                        />
-                        <span>Đồng bộ</span>
-                      </button>
-                    )}
-                    {historyStoreSheetUrl && (
-                      <a
-                        href={historyStoreSheetUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-xs font-medium text-[#0F8C7D] hover:underline"
-                      >
-                        <span>Mở Sheet</span>
-                        <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                      </a>
-                    )}
-                  </div>
-                </div>
-
-                {(!isHistoryLinkConnected || isEditingHistoryLink) && (
-                  <div className="flex flex-col gap-2 sm:flex-row">
-                    <input
-                      id="modal-history-store-url"
-                      type="url"
-                      placeholder="Dán link Google Sheet lưu & tra cứu đơn hàng..."
-                      value={historyLinkInput}
-                      onChange={(e) => setHistoryLinkInput(e.target.value)}
-                      className="h-9 flex-1 rounded-md border border-[#DCE6EA] bg-white px-3 text-xs text-[#16232E] placeholder:text-[#8496A4] focus:border-[#0F8C7D] focus:outline-none"
-                    />
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="submit"
-                        disabled={isSyncingHistoryStore}
-                        className="inline-flex h-9 items-center justify-center rounded-lg bg-[#0F8C7D] px-3.5 text-xs font-medium text-white transition-colors hover:bg-[#0C7568] disabled:opacity-60 whitespace-nowrap shrink-0"
-                      >
-                        {isSyncingHistoryStore ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                        ) : (
-                          'Lưu link'
-                        )}
-                      </button>
-                      {isHistoryLinkConnected && isEditingHistoryLink && (
+              {(!isHistoryLinkConnected || Boolean(historyStoreError) || Boolean(historyLookupError)) && (
+                <div className="rounded-lg border border-[#DCE6EA] bg-white px-3.5 py-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-[#16232E]">
+                        <AlertTriangle className="h-4 w-4 shrink-0 text-[#B45309]" aria-hidden="true" />
+                        <span>Chưa kết nối file Tra cứu &amp; Lưu Đơn hàng</span>
+                      </div>
+                      <p className="mt-1 text-[11px] text-[#556877]">
+                        Đang lưu tạm trên trình duyệt ({Math.min(archivedQuotes.length, MAX_LOCAL_ARCHIVED_QUOTES)}/{MAX_LOCAL_ARCHIVED_QUOTES} đơn). Kết nối tại CÀI ĐẶT → Đồng bộ Google Sheet.
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      {onOpenSyncSettings && (
                         <button
                           type="button"
                           onClick={() => {
-                            setHistoryLinkInput(historyStoreSheetUrl);
-                            setIsEditingHistoryLink(false);
+                            onClose();
+                            onOpenSyncSettings();
                           }}
-                          className="inline-flex h-9 items-center justify-center rounded-lg border border-[#DCE6EA] bg-white px-2.5 text-xs font-medium text-[#556877] hover:bg-[#EFF5F7] whitespace-nowrap shrink-0"
+                          className="inline-flex h-8 items-center gap-1 rounded-md border border-[#0F8C7D]/35 bg-[#EBF7F5] px-2.5 text-xs font-semibold text-[#0C7568] transition-colors hover:bg-[#D9EFEA] whitespace-nowrap"
                         >
-                          Hủy
+                          <span>Nhập link tại CÀI ĐẶT</span>
                         </button>
                       )}
                     </div>
                   </div>
-                )}
-
-                <p className="text-[11px] text-[#556877]">
-                  {isHistoryLinkConnected && historyStoreMeta
-                    ? `Đã kết nối: ${historyStoreMeta.spreadsheetTitle} — (${archivedQuotes.length} Đơn) — Lưu trữ để đồng bộ & tìm đơn cũ.`
-                    : `Chưa kết nối Sheet — đang lưu trên trình duyệt (${Math.min(archivedQuotes.length, MAX_LOCAL_ARCHIVED_QUOTES)}/${MAX_LOCAL_ARCHIVED_QUOTES} đơn gần nhất). Nhập từ khóa để tìm đơn cũ.`}
-                </p>
-
-                {historyStoreError && (
-                  <div
-                    role="alert"
-                    className="flex items-start gap-2 rounded-md border border-[#F2C7C1] bg-[#FDF2F0] px-3 py-2 text-xs text-[#C93B2B]"
-                  >
-                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span className="break-words">{historyStoreError}</span>
-                  </div>
-                )}
-
-                {linkFeedback?.tab === 'history' && linkFeedback.slot === 'primary' && (
-                  <div
-                    role="status"
-                    className={`flex items-start gap-2 rounded-md px-3 py-2 text-xs ${
-                      linkFeedback.kind === 'error'
-                        ? 'border border-[#F2C7C1] bg-[#FDF2F0] text-[#C93B2B]'
-                        : linkFeedback.kind === 'success'
-                          ? 'border border-[#0F8C7D]/25 bg-[#EBF7F5] text-[#0C7568]'
-                          : 'border border-[#DCE6EA] bg-white text-[#556877]'
-                    }`}
-                  >
-                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span>{linkFeedback.text}</span>
-                  </div>
-                )}
-              </form>
-
-              {/* Secondary: Lookup-only Orders */}
-              <form
-                onSubmit={handleSubmitHistoryLookupLink}
-                className="space-y-2 border-t border-dashed border-[#DCE6EA] pt-2.5"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label
-                    htmlFor="modal-history-lookup-url"
-                    className="text-xs font-semibold text-[#16232E]"
-                  >
-                    Link Google Sheet Tra cứu Đơn hàng:
-                    {isHistoryLookupConnected && historyLookupMeta && (
-                      <span className="ml-1.5 font-semibold text-[#0C7568]">
-                        {historyLookupMeta.spreadsheetTitle}
-                      </span>
-                    )}
-                  </label>
-                  <div className="flex items-center gap-3">
-                    {isHistoryLookupConnected && !isEditingHistoryLookupLink && (
-                      <button
-                        type="button"
-                        onClick={() => setIsEditingHistoryLookupLink(true)}
-                        className="inline-flex h-7 items-center rounded-md border border-[#DCE6EA] bg-white px-2.5 text-xs font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] whitespace-nowrap"
-                      >
-                        Đổi link
-                      </button>
-                    )}
-                    {historyLookupSheetUrl && (
-                      <a
-                        href={historyLookupSheetUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-xs font-medium text-[#0F8C7D] hover:underline"
-                      >
-                        <span>Mở Sheet</span>
-                        <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                      </a>
-                    )}
-                  </div>
-                </div>
-
-                {(!isHistoryLookupConnected || isEditingHistoryLookupLink) && (
-                  <div className="flex flex-col gap-2 sm:flex-row">
-                    <input
-                      id="modal-history-lookup-url"
-                      type="url"
-                      placeholder="Dán link Google Sheet chỉ dùng để tra cứu đơn hàng cũ..."
-                      value={historyLookupLinkInput}
-                      onChange={(e) => setHistoryLookupLinkInput(e.target.value)}
-                      className="h-9 flex-1 rounded-md border border-[#DCE6EA] bg-white px-3 text-xs text-[#16232E] placeholder:text-[#8496A4] focus:border-[#0F8C7D] focus:outline-none"
-                    />
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="submit"
-                        disabled={isSyncingHistoryLookup}
-                        className="inline-flex h-9 items-center justify-center rounded-lg bg-[#0F8C7D] px-3.5 text-xs font-medium text-white transition-colors hover:bg-[#0C7568] disabled:opacity-60 whitespace-nowrap shrink-0"
-                      >
-                        {isSyncingHistoryLookup ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                        ) : (
-                          'Lưu link'
-                        )}
-                      </button>
-                      {isHistoryLookupConnected && isEditingHistoryLookupLink && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setHistoryLookupLinkInput(historyLookupSheetUrl);
-                            setIsEditingHistoryLookupLink(false);
-                          }}
-                          className="inline-flex h-9 items-center justify-center rounded-lg border border-[#DCE6EA] bg-white px-2.5 text-xs font-medium text-[#556877] hover:bg-[#EFF5F7] whitespace-nowrap shrink-0"
-                        >
-                          Hủy
-                        </button>
-                      )}
+                  {(historyStoreError || historyLookupError) && (
+                    <div
+                      role="alert"
+                      className="mt-2 flex items-start gap-2 rounded-md border border-[#F2C7C1] bg-[#FDF2F0] px-3 py-2 text-xs text-[#C93B2B]"
+                    >
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span className="break-words">{historyStoreError || historyLookupError}</span>
                     </div>
-                  </div>
-                )}
-
-                <p className="text-[11px] text-[#556877]">
-                  {isHistoryLookupConnected && historyLookupMeta
-                    ? `Đã kết nối: ${historyLookupMeta.spreadsheetTitle} — chỉ đọc để đồng bộ & tìm đơn cũ.`
-                    : 'Không bắt buộc. Kết nối thêm 1 file lưu trữ cũ để đồng bộ và tìm kiếm chung.'}
-                </p>
-
-                {historyLookupError && (
-                  <div
-                    role="alert"
-                    className="flex items-start gap-2 rounded-md border border-[#F2C7C1] bg-[#FDF2F0] px-3 py-2 text-xs text-[#C93B2B]"
-                  >
-                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span className="break-words">{historyLookupError}</span>
-                  </div>
-                )}
-
-                {linkFeedback?.tab === 'history' && linkFeedback.slot === 'lookup' && (
-                  <div
-                    role="status"
-                    className={`flex items-start gap-2 rounded-md px-3 py-2 text-xs ${
-                      linkFeedback.kind === 'error'
-                        ? 'border border-[#F2C7C1] bg-[#FDF2F0] text-[#C93B2B]'
-                        : linkFeedback.kind === 'success'
-                          ? 'border border-[#0F8C7D]/25 bg-[#EBF7F5] text-[#0C7568]'
-                          : 'border border-[#DCE6EA] bg-white text-[#556877]'
-                    }`}
-                  >
-                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span>{linkFeedback.text}</span>
-                  </div>
-                )}
-              </form>
+                  )}
+                </div>
+              )}
 
               <div className="space-y-1.5">
-                <div className="relative">
-                  <Search
-                    className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#8496A4]"
-                    aria-hidden="true"
-                  />
-                  <input
-                    type="search"
-                    placeholder="Tìm số báo giá, công ty, MST… (nhập từ khóa để lọc đơn cũ)"
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    className="h-10 w-full rounded-lg border border-[#DCE6EA] bg-white pl-9 pr-3 text-sm text-[#16232E] placeholder:text-[#8496A4] focus:border-[#0F8C7D] focus:outline-none"
-                  />
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <Search
+                      className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#8496A4]"
+                      aria-hidden="true"
+                    />
+                    <input
+                      type="search"
+                      placeholder="Tìm số báo giá, công ty, MST… (nhập từ khóa để lọc đơn cũ)"
+                      value={query}
+                      onChange={(e) => setQuery(e.target.value)}
+                      className="h-10 w-full rounded-lg border border-[#DCE6EA] bg-white pl-9 pr-3 text-sm text-[#16232E] placeholder:text-[#8496A4] focus:border-[#0F8C7D] focus:outline-none"
+                    />
+                  </div>
+                  {hasAnyHistorySourceUrl && !needsAuth && (
+                    <button
+                      type="button"
+                      disabled={isSyncingAnyHistory}
+                      onClick={onRefreshHistoryStore}
+                      className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg border border-[#DCE6EA] bg-white px-3 text-xs font-medium text-[#556877] hover:bg-[#EFF5F7] hover:text-[#16232E] disabled:opacity-60 whitespace-nowrap"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${isSyncingAnyHistory ? 'animate-spin' : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>Đồng bộ</span>
+                    </button>
+                  )}
                 </div>
                 {mergedEntries.length > 0 && (
                   <p className="text-[11px] text-[#556877]">
@@ -1348,11 +1354,12 @@ export function QuotationHistoryModal({
                     : 'Không tìm thấy báo giá phù hợp với từ khóa.'}
                 </div>
               ) : (
-                <div className="space-y-3">
+                <div className="space-y-2">
                   {filteredEntries.map((entry) => {
                     const isEntryLoading = loadingEntryKey === entry.key;
                     const isIndexOnly =
                       entry.kind === 'archived' && !entry.archived.draft;
+                    const bbgnState = getBbgnStateForEntry(entry);
                     return (
                       <div
                         key={entry.key}
@@ -1371,36 +1378,51 @@ export function QuotationHistoryModal({
                             ? 'Nhấn để tải chi tiết dòng này từ Google Sheet và xem trước PDF'
                             : 'Nhấn để xem trước báo giá dạng PDF'
                         }
-                        className="cursor-pointer rounded-lg border border-[#DCE6EA] bg-white p-3.5 transition-colors hover:border-[#0F8C7D]/60 hover:bg-[#F9FCFB] focus:border-[#0F8C7D] focus:outline-none focus:ring-2 focus:ring-[#0F8C7D]/20"
+                        className="cursor-pointer rounded-lg border border-[#DCE6EA] bg-white px-3.5 py-2.5 transition-colors hover:border-[#0F8C7D]/60 hover:bg-[#F9FCFB] focus:border-[#0F8C7D] focus:outline-none focus:ring-2 focus:ring-[#0F8C7D]/20"
                       >
-                        <div className="flex flex-wrap items-start justify-between gap-3">
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-mono text-sm font-semibold text-[#0F8C7D]">
+                        <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between lg:gap-4">
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                              <span className="font-mono text-sm font-semibold text-[#0F8C7D] whitespace-nowrap">
                                 {entry.quoteNumber || 'Chưa đặt số BG'}
                               </span>
                               {entry.quoteDateLabel && (
-                                <span className="rounded bg-[#EFF5F7] px-1.5 py-0.5 font-mono text-[11px] text-[#556877]">
+                                <span className="rounded bg-[#EFF5F7] px-1.5 py-0.5 font-mono text-[11px] text-[#556877] whitespace-nowrap">
                                   {entry.quoteDateLabel}
                                 </span>
                               )}
-                              <span className="text-xs text-[#556877]">
+                              <span className="text-xs text-[#556877] whitespace-nowrap">
                                 {isIndexOnly
                                   ? 'Chưa tải chi tiết'
                                   : `${entry.itemCount} hạng mục`}
                               </span>
                               {entry.kind === 'archived' &&
                                 (isIndexOnly ? (
-                                  <span className="rounded bg-[#EFF5F7] px-1.5 py-0.5 text-[10px] font-semibold text-[#556877]">
+                                  <span className="rounded bg-[#EFF5F7] px-1.5 py-0.5 text-[10px] font-semibold text-[#556877] whitespace-nowrap">
                                     Chỉ mục
                                   </span>
                                 ) : (
-                                  <span className="rounded bg-[#EBF7F5] px-1.5 py-0.5 text-[10px] font-semibold text-[#0C7568]">
+                                  <span className="rounded bg-[#EBF7F5] px-1.5 py-0.5 text-[10px] font-semibold text-[#0C7568] whitespace-nowrap">
                                     Đầy đủ
                                   </span>
                                 ))}
+                              {entry.kind === 'archived' && entry.archived.isCorrupted && (
+                                <span className="rounded border border-[#F2C7C1] bg-[#FDF2F0] px-1.5 py-0.5 text-[10px] font-semibold text-[#C93B2B] whitespace-nowrap">
+                                  {entry.archived.corruptReason || 'Dữ liệu dòng này bị lỗi định dạng'}
+                                </span>
+                              )}
+                              {bbgnState.status === 'completed' && (
+                                <span className="rounded bg-[#EBF7F5] px-1.5 py-0.5 text-[10px] font-semibold text-[#0C7568] whitespace-nowrap">
+                                  Đã giao xong ({bbgnState.count})
+                                </span>
+                              )}
+                              {bbgnState.status === 'partial' && (
+                                <span className="rounded border border-[#E5C97B] bg-[#FFF8DC] px-1.5 py-0.5 text-[10px] font-semibold text-[#7A5400] whitespace-nowrap">
+                                  Đã giao đợt ({bbgnState.count})
+                                </span>
+                              )}
                               {isEntryLoading && (
-                                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#0F8C7D]">
+                                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#0F8C7D] whitespace-nowrap">
                                   <Loader2
                                     className="h-3 w-3 animate-spin"
                                     aria-hidden="true"
@@ -1408,23 +1430,26 @@ export function QuotationHistoryModal({
                                   <span>Đang tải chi tiết...</span>
                                 </span>
                               )}
-                            </div>
-                            <div className="mt-1 text-sm font-medium text-[#16232E]">
-                              {entry.customerName || 'Chưa rõ tên khách hàng'}
+                              <span className="hidden text-[#DCE6EA] lg:inline" aria-hidden="true">
+                                |
+                              </span>
+                              <span className="min-w-0 text-sm font-medium text-[#16232E]">
+                                {entry.customerName || 'Chưa rõ tên khách hàng'}
+                              </span>
                               {entry.customerTaxCode ? (
-                                <span className="ml-2 font-mono text-xs font-normal text-[#556877]">
+                                <span className="font-mono text-xs font-normal text-[#556877] whitespace-nowrap">
                                   MST: {entry.customerTaxCode}
                                 </span>
                               ) : null}
                             </div>
                             {isIndexOnly ? (
-                              <p className="mt-2 text-xs italic text-[#8496A4]">
-                                Nhấn Xem / Mở lại / Nhân bản để tải chi tiết dòng này từ Google Sheet.
+                              <p className="text-xs italic text-[#8496A4]">
+                                Nhấn vào dòng / Mở lại / Nhân bản để tải chi tiết dòng này từ Google Sheet.
                               </p>
                             ) : (
-                              <ul className="mt-2 space-y-0.5 text-xs text-[#556877]">
+                              <ul className="flex flex-wrap items-center gap-x-4 gap-y-0.5 text-xs text-[#556877]">
                                 {entry.previewItems.map((it) => (
-                                  <li key={it.id} className="truncate">
+                                  <li key={it.id} className="max-w-full truncate">
                                     • {it.label}
                                     {' — '}
                                     <span className="font-mono text-[#16232E]">
@@ -1433,38 +1458,19 @@ export function QuotationHistoryModal({
                                   </li>
                                 ))}
                                 {entry.itemCount > 3 && (
-                                  <li className="italic text-[#8496A4]">
-                                    … và {entry.itemCount - 3} hạng mục khác
+                                  <li className="italic text-[#8496A4] whitespace-nowrap">
+                                    … +{entry.itemCount - 3} hạng mục
                                   </li>
                                 )}
                               </ul>
                             )}
                           </div>
 
-                          <div className="flex shrink-0 flex-col items-end gap-2">
-                            <span className="font-mono text-sm font-bold text-[#16232E] tabular-nums">
+                          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 lg:flex-nowrap lg:justify-end lg:gap-3">
+                            <span className="font-mono text-sm font-bold text-[#16232E] tabular-nums whitespace-nowrap">
                               {formatVnd(entry.totalAmount)} đ
                             </span>
-                            <div className="flex flex-wrap items-center justify-end gap-1.5">
-                              <button
-                                type="button"
-                                disabled={isEntryLoading}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handlePreviewEntry(entry);
-                                }}
-                                className="inline-flex h-8 items-center gap-1 rounded-md border border-[#DCE6EA] bg-white px-2.5 text-xs font-medium text-[#0F8C7D] transition-colors hover:border-[#0F8C7D]/50 hover:bg-[#EBF7F5] disabled:cursor-wait disabled:opacity-60 whitespace-nowrap"
-                              >
-                                {isEntryLoading ? (
-                                  <Loader2
-                                    className="h-3.5 w-3.5 animate-spin"
-                                    aria-hidden="true"
-                                  />
-                                ) : (
-                                  <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                                )}
-                                <span>Xem</span>
-                              </button>
+                            <div className="flex flex-wrap items-center justify-end gap-1.5 lg:flex-nowrap">
                               <button
                                 type="button"
                                 disabled={isEntryLoading}
@@ -1492,6 +1498,66 @@ export function QuotationHistoryModal({
                                 <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                                 <span>Nhân bản</span>
                               </button>
+                              {onCreateBbgnFromArchived && onCreateBbgnFromHistoryGroup && (
+                                <button
+                                  type="button"
+                                  disabled={isEntryLoading}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleBbgnAction(entry);
+                                  }}
+                                  className={
+                                    bbgnState.status === 'completed'
+                                      ? 'inline-flex h-8 items-center gap-1 rounded-md bg-[#0C7568] px-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#095E53] disabled:cursor-wait disabled:opacity-60 whitespace-nowrap'
+                                      : bbgnState.status === 'partial'
+                                        ? 'inline-flex h-8 items-center gap-1 rounded-md border border-[#E5C97B] bg-[#FFF8DC] px-2.5 text-xs font-semibold text-[#7A5400] transition-colors hover:bg-[#FEF0B8] disabled:cursor-wait disabled:opacity-60 whitespace-nowrap'
+                                        : 'inline-flex h-8 items-center gap-1 rounded-md border border-[#DCE6EA] bg-white px-2.5 text-xs font-semibold text-[#16232E] transition-colors hover:bg-[#EFF5F7] disabled:cursor-wait disabled:opacity-60 whitespace-nowrap'
+                                  }
+                                >
+                                  {bbgnState.status === 'completed' ? (
+                                    <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                                  ) : bbgnState.status === 'partial' ? (
+                                    <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+                                  ) : (
+                                    <FilePlus2
+                                      className="h-3.5 w-3.5 text-[#0F8C7D]"
+                                      aria-hidden="true"
+                                    />
+                                  )}
+                                  <span>
+                                    {bbgnState.status === 'completed'
+                                      ? `Đã giao xong (${bbgnState.count})`
+                                      : bbgnState.status === 'partial'
+                                        ? `Đã giao đợt (${bbgnState.count})`
+                                        : 'Lập BBGN từ BG này'}
+                                  </span>
+                                </button>
+                              )}
+                              {onCreateHdnFromArchived && onCreateHdnFromHistoryGroup && (() => {
+                                const hdnState = getHdnStateForEntry(entry);
+                                return (
+                                  <button
+                                    type="button"
+                                    disabled={isEntryLoading}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleHdnAction(entry);
+                                    }}
+                                    className={`inline-flex h-8 items-center gap-1 rounded-md border px-2.5 text-xs font-semibold transition-colors disabled:cursor-wait disabled:opacity-60 whitespace-nowrap ${
+                                      hdnState.linked
+                                        ? 'border-[#E6A29B] bg-[#FDF2F0] text-[#CC0000] hover:bg-[#FBE4E0]'
+                                        : 'border-[#F2C7C1] bg-white text-[#CC0000] hover:bg-[#FDF2F0]'
+                                    }`}
+                                  >
+                                    {hdnState.linked ? (
+                                      <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                    ) : (
+                                      <ReceiptText className="h-3.5 w-3.5" aria-hidden="true" />
+                                    )}
+                                    <span>{hdnState.linked ? 'Đã xuất HĐ' : 'Lập HĐN từ BG này'}</span>
+                                  </button>
+                                );
+                              })()}
                             </div>
                           </div>
                         </div>
@@ -1544,6 +1610,117 @@ export function QuotationHistoryModal({
               onDuplicateHistory(target.group);
             }
           }}
+        />
+      )}
+
+      {batchesEntry &&
+        onOpenSavedBbgn &&
+        onDeleteBbgnBatch &&
+        onToggleQuoteBbgnCompleted &&
+        onCreateBbgnFromArchived &&
+        onCreateBbgnFromHistoryGroup && (() => {
+          const state = getBbgnStateForEntry(batchesEntry);
+          const sourceKey = getEntrySourceQuoteKey(batchesEntry);
+          const liveArch =
+            batchesEntry.kind === 'archived'
+              ? archivedQuotes.find((q) => q.id === batchesEntry.archived.id) ??
+                batchesEntry.archived
+              : null;
+          return (
+            <BbgnQuoteBatchesModal
+              open
+              quoteNumber={batchesEntry.quoteNumber}
+              quoteDateLabel={batchesEntry.quoteDateLabel}
+              customerName={batchesEntry.customerName}
+              customerTaxCode={batchesEntry.customerTaxCode}
+              sourceQuoteKey={sourceKey}
+              archived={liveArch}
+              batches={state.batches}
+              quoteTotal={batchesEntry.totalAmount}
+              isSecondaryLink={Boolean(
+                batchesEntry.kind === 'archived' && batchesEntry.archived.id.startsWith('lookup-')
+              )}
+              isCompleted={state.status === 'completed'}
+              onEnsureArchivedLoaded={onEnsureArchivedLoaded}
+              onOpenBatch={async (rec, mode) => {
+                await onOpenSavedBbgn(rec, mode);
+                setBatchesEntry(null);
+                onClose();
+              }}
+              onDeleteBatch={async (rec) => {
+                await onDeleteBbgnBatch(rec);
+              }}
+              onCreateNewBatch={async (existingBatches) => {
+                if (batchesEntry.kind === 'archived') {
+                  const loaded = liveArch?.draft
+                    ? liveArch
+                    : await onEnsureArchivedLoaded(batchesEntry.archived);
+                  if (loaded) {
+                    onCreateBbgnFromArchived(loaded, sourceKey, existingBatches);
+                  }
+                } else {
+                  onCreateBbgnFromHistoryGroup(batchesEntry.group, sourceKey, existingBatches);
+                }
+                setBatchesEntry(null);
+                onClose();
+              }}
+              onToggleCompleted={async (completed) => {
+                if (liveArch) {
+                  await onToggleQuoteBbgnCompleted(liveArch, completed);
+                }
+              }}
+              seller={seller}
+              onClose={() => setBatchesEntry(null)}
+            />
+          );
+        })()}
+
+      {previewHdnState && onOpenLinkedHdn && (
+        <HistoryHdnPreviewModal
+          open
+          invoiceLabel={
+            previewHdnState.draft.invoiceNumber?.trim()
+              ? `${previewHdnState.draft.serial || '1C26TYY'} - Số ${previewHdnState.draft.invoiceNumber.trim()}`
+              : `${previewHdnState.draft.serial || '1C26TYY'} - <Chưa cấp số>`
+          }
+          invoiceDateLabel={formatIsoToViDate(previewHdnState.draft.invoiceDate || '')}
+          customerName={
+            previewHdnState.draft.customerName || previewHdnState.entry.customerName
+          }
+          {...(previewHdnState.entry.quoteNumber
+            ? { sourceQuoteNumber: previewHdnState.entry.quoteNumber }
+            : {})}
+          draft={previewHdnState.draft}
+          seller={seller}
+          reopenLabel="Mở lại HĐN"
+          onClose={() => setPreviewHdnState(null)}
+          onReopen={() => {
+            const target = previewHdnState;
+            setPreviewHdnState(null);
+            void Promise.resolve(
+              onOpenLinkedHdn(
+                target.entry.kind === 'archived' ? target.entry.archived : null,
+                target.linkedHdn,
+                target.sourceQuoteKey
+              )
+            ).finally(() => onClose());
+          }}
+          {...(onDeleteSavedHdn &&
+          (previewHdnState.linkedHdn?.id ||
+            (previewHdnState.entry.kind === 'archived' && previewHdnState.entry.archived.id))
+            ? {
+                onDelete: async () => {
+                  const targetId =
+                    previewHdnState.linkedHdn?.id ||
+                    (previewHdnState.entry.kind === 'archived'
+                      ? previewHdnState.entry.archived.id
+                      : '');
+                  if (!targetId) return;
+                  await onDeleteSavedHdn(targetId);
+                  setPreviewHdnState(null);
+                },
+              }
+            : {})}
         />
       )}
     </div>

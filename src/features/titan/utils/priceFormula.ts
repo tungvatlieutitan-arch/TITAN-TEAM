@@ -10,51 +10,144 @@ export function hasFormulaSyntax(raw: string): boolean {
   return FORMULA_CHAR_REGEX.test(raw);
 }
 
+function formatSingleNumberToken(
+  token: string,
+  isDeleting = false
+): string {
+  if (!token) return token;
+
+  // Handle trailing separator while actively typing:
+  // always normalize a trailing '.' (e.g. numpad dot) to decimal ','
+  if (token.endsWith('.') || token.endsWith(',')) {
+    const base = token.slice(0, -1);
+    if (!base) return ',';
+    const baseFormatted = formatSingleNumberToken(base, false);
+    if (baseFormatted.includes(',')) return baseFormatted;
+    return `${baseFormatted},`;
+  }
+
+  const dotCount = (token.match(/\./g) || []).length;
+  const commaCount = (token.match(/,/g) || []).length;
+
+  let intPart = '';
+  let decPart: string | null = null;
+
+  if (dotCount > 0 && commaCount > 0) {
+    if (token.lastIndexOf(',') > token.lastIndexOf('.')) {
+      // Vietnamese format: 1.250,5
+      const lastComma = token.lastIndexOf(',');
+      intPart = token.slice(0, lastComma).replace(/\D/g, '');
+      decPart = token.slice(lastComma + 1).replace(/\D/g, '');
+    } else {
+      // English format pasted: 1,250.5 -> normalize to 1.250,5
+      const lastDot = token.lastIndexOf('.');
+      intPart = token.slice(0, lastDot).replace(/\D/g, '');
+      decPart = token.slice(lastDot + 1).replace(/\D/g, '');
+    }
+  } else if (dotCount === 0 && commaCount === 0) {
+    intPart = token.replace(/\D/g, '');
+  } else if (dotCount > 1) {
+    // Multiple dots: check if last dot is a decimal separator (e.g. 285.000.6 or 1.250.000.65)
+    const parts = token.split('.');
+    const lastPart = parts[parts.length - 1] ?? '';
+    const middleAreThousands = parts.slice(1, -1).every((p) => p.length === 3);
+    if (!isDeleting && middleAreThousands && lastPart.length > 0 && lastPart.length < 3) {
+      intPart = parts.slice(0, -1).join('').replace(/\D/g, '');
+      decPart = lastPart.replace(/\D/g, '');
+    } else {
+      // Otherwise: Vietnamese thousands separators (e.g. 1.000.000)
+      intPart = token.replace(/\D/g, '');
+    }
+  } else if (commaCount > 1) {
+    // Multiple commas: strip all and format as integer with Vietnamese dots
+    intPart = token.replace(/\D/g, '');
+  } else if (commaCount === 1) {
+    // Single comma is ALWAYS the Vietnamese decimal separator (e.g. 48,3 or 0,125)
+    const [before = '', after = ''] = token.split(',');
+    intPart = before.replace(/\D/g, '');
+    decPart = after.replace(/\D/g, '');
+  } else {
+    // dotCount === 1, commaCount === 0
+    const [before = '', after = ''] = token.split('.');
+    if (/^0+$/.test(before)) {
+      // Leading zero (e.g. 0.5, 0.125) is ALWAYS decimal -> 0,5 / 0,125
+      intPart = '0';
+      decPart = after.replace(/\D/g, '');
+    } else if (isDeleting || after.length >= 3) {
+      // Thousands grouping & continuing to type into a grouped integer (e.g. 1.000 -> 1.0000 -> 10.000)
+      intPart = token.replace(/\D/g, '');
+    } else {
+      // Single dot with 1-2 fractional digits (e.g. 48.3, 1.08, 1250.5) -> decimal comma (48,3, 1,08, 1.250,5)
+      intPart = before.replace(/\D/g, '');
+      decPart = after.replace(/\D/g, '');
+    }
+  }
+
+  intPart = intPart.replace(/^0+(?=\d)/, '') || (decPart !== null ? '0' : intPart);
+  const formattedInt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  return decPart !== null ? `${formattedInt},${decPart}` : formattedInt;
+}
+
 /**
  * Formats a plain numeric string (no formula operators/letters) using Vietnamese
- * thousands dots (`.`) and decimal comma (`,`), preserving active typing and backspace.
+ * thousands dots (`.`) and decimal comma (`,`), converting `.` decimals like `48.3` to `48,3`.
  */
 export function formatPlainNumberInput(raw: string, prevDisplay = ''): string {
   const trimmed = raw.trim().replace(/\s+/g, '');
   if (!trimmed) return '';
   if (hasFormulaSyntax(trimmed)) return raw;
 
-  const dotCount = (trimmed.match(/\./g) || []).length;
-  const commaCount = (trimmed.match(/,/g) || []).length;
+  const isDeletingFromThousands =
+    Boolean(prevDisplay) &&
+    prevDisplay.includes('.') &&
+    !trimmed.includes(',') &&
+    raw.length < prevDisplay.length;
 
-  let intPart = '';
-  let decPart: string | null = null;
+  return formatSingleNumberToken(trimmed, isDeletingFromThousands);
+}
 
-  if (commaCount > 0) {
-    const lastComma = trimmed.lastIndexOf(',');
-    intPart = trimmed.slice(0, lastComma).replace(/\D/g, '');
-    decPart = trimmed.slice(lastComma + 1).replace(/\D/g, '');
-  } else if (dotCount === 0 || dotCount > 1) {
-    intPart = trimmed.replace(/\D/g, '');
-  } else {
-    const [before = '', after = ''] = trimmed.split('.');
-    const isDeletingFromThousands =
-      prevDisplay.includes('.') &&
-      !prevDisplay.includes(',') &&
-      raw.length < prevDisplay.length;
-    const isValidThousandsShape =
-      before.length >= 1 && before.length <= 3 && after.length === 3;
-    const isSingleDotTypedDecimal =
-      !isDeletingFromThousands &&
-      !isValidThousandsShape &&
-      (after.length <= 2 || before.length > 3);
+/**
+ * Formats numbers inside both plain numeric inputs and formula expressions using
+ * Vietnamese thousands dots (`.`) and decimal comma (`,`), converting typed `.`
+ * decimals (like `48.3`) to `48,3` while properly grouping integers (like `100.000`).
+ */
+export function formatFormulaInput(raw: string, prevDisplay = ''): string {
+  if (!raw.trim()) return '';
+  if (!hasFormulaSyntax(raw)) {
+    return formatPlainNumberInput(raw, prevDisplay);
+  }
+  const isDeleting = Boolean(prevDisplay) && raw.length < prevDisplay.length;
+  let out = '';
+  let i = 0;
 
-    if (isSingleDotTypedDecimal) {
-      intPart = before.replace(/\D/g, '');
-      decPart = after.replace(/\D/g, '');
-    } else {
-      intPart = trimmed.replace(/\D/g, '');
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (!ch) break;
+
+    const prevCh = i > 0 ? raw[i - 1] ?? '' : '';
+    const startsNumericToken =
+      /\d/.test(ch) && !/[A-Za-z_]/.test(prevCh);
+
+    if (startsNumericToken) {
+      const start = i;
+      while (i < raw.length && /[\d.,]/.test(raw[i] ?? '')) {
+        i++;
+      }
+      const token = raw.slice(start, i);
+      const tokenWasGrouped =
+        isDeleting &&
+        token.includes('.') &&
+        !token.includes(',') &&
+        prevDisplay.includes('.');
+      out += formatSingleNumberToken(token, tokenWasGrouped);
+      continue;
     }
+
+    out += ch;
+    i++;
   }
 
-  intPart = intPart.replace(/^0+(?=\d)/, '') || (decPart !== null ? '0' : '');
-  const formattedInt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
-  return decPart !== null ? `${formattedInt},${decPart}` : formattedInt;
+  return out;
 }
 
 type Token =
@@ -64,8 +157,22 @@ type Token =
   | { type: 'sep' }
   | { type: 'ident'; value: string };
 
-function parseNumberLiteral(raw: string): number {
-  const cleaned = raw.trim();
+/**
+ * Single source of truth for parsing Vietnamese-formatted numeric inputs across
+ * prices, formulas, supplier weights, material dimensions, and densities (KLR).
+ * Rules:
+ * - Both `.` and `,` present: whichever appears last is the decimal separator.
+ * - Multiple dots (e.g. `285.000.6` vs `1.250.000`): if middle groups are 3 digits
+ *   and the last group has 1-2 digits, treat the last dot as decimal; otherwise thousands.
+ * - Single dot: leading zero (`0.5`, `0.125`) or 1-2 fractional digits (`7.93`, `1250.5`)
+ *   is decimal; non-zero integer with >= 3 trailing digits (`1.000`, `785.000`) is thousands.
+ * - Single comma: always decimal separator.
+ * - Multiple commas: strip as thousands separators.
+ */
+export function parseVietnameseNumberLiteral(raw: string): number {
+  const cleaned = raw.trim().replace(/\s+/g, '');
+  if (!cleaned) return Number.NaN;
+
   const dotCount = (cleaned.match(/\./g) || []).length;
   const commaCount = (cleaned.match(/,/g) || []).length;
 
@@ -78,12 +185,19 @@ function parseNumberLiteral(raw: string): number {
       normalized = cleaned.replace(/,/g, '');
     }
   } else if (dotCount > 1) {
-    // Multiple dots: Vietnamese thousands separators (e.g. 1.250.000)
-    normalized = cleaned.replace(/\./g, '');
-  } else if (dotCount === 1) {
-    // Single dot followed by exactly 3 digits (e.g. 785.000) -> thousands separator
+    // Multiple dots: detect decimal tail (e.g. 285.000.6) vs thousands (e.g. 1.250.000)
     const parts = cleaned.split('.');
-    if (parts[1] && parts[1].length === 3 && (parts[0]?.length ?? 0) >= 1) {
+    const lastPart = parts[parts.length - 1] ?? '';
+    const middleAreThousands = parts.slice(1, -1).every((p) => p.length === 3);
+    if (middleAreThousands && lastPart.length > 0 && lastPart.length < 3) {
+      normalized = `${parts.slice(0, -1).join('')}.${lastPart}`;
+    } else {
+      normalized = cleaned.replace(/\./g, '');
+    }
+  } else if (dotCount === 1) {
+    // Single dot with non-zero integer part and >= 3 trailing digits (e.g. 785.000, 1.0000) -> thousands separator
+    const [before = '', after = ''] = cleaned.split('.');
+    if (!/^0+$/.test(before) && after.length >= 3) {
       normalized = cleaned.replace('.', '');
     }
   } else if (commaCount > 1) {
@@ -93,6 +207,22 @@ function parseNumberLiteral(raw: string): number {
   }
 
   return Number.parseFloat(normalized);
+}
+
+/** Format a parsed number in Vietnamese locale (up to 4 fractional digits) for interpreted-value hints. */
+export function formatInterpretedNumber(raw?: string, maxFractionDigits = 4): string | null {
+  const s = (raw ?? '').trim();
+  if (!s || (!s.includes('.') && !s.includes(','))) return null;
+  const parsed = parseVietnameseNumberLiteral(s);
+  if (!Number.isFinite(parsed)) return null;
+  return new Intl.NumberFormat('vi-VN', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: maxFractionDigits,
+  }).format(parsed);
+}
+
+function parseNumberLiteral(raw: string): number {
+  return parseVietnameseNumberLiteral(raw);
 }
 
 function tokenize(expr: string): Token[] {
@@ -304,7 +434,7 @@ function evaluateTokens(tokens: Token[]): number {
   return result;
 }
 
-export function evaluatePriceFormula(rawInput?: string): PriceFormulaResult {
+export function evaluatePriceFormula(rawInput?: string, maxDecimals = 2): PriceFormulaResult {
   const raw = (rawInput ?? '').trim();
   if (!raw) {
     return { value: null, isFormula: false, error: null };
@@ -332,8 +462,9 @@ export function evaluatePriceFormula(rawInput?: string): PriceFormulaResult {
     if (!Number.isFinite(result)) {
       return { value: null, isFormula, error: 'Kết quả không hợp lệ' };
     }
+    const factor = 10 ** Math.max(0, Math.min(6, Math.trunc(maxDecimals)));
     return {
-      value: Math.round(result * 100) / 100,
+      value: Math.round(result * factor) / factor,
       isFormula,
       error: null,
     };

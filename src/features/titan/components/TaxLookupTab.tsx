@@ -15,23 +15,21 @@ import {
   DEFAULT_USER_EMAIL,
   lookupBusinessByTaxCode,
   normalizeSearchText,
-  SAMPLE_TAX_CODES,
   searchBusinessesByName,
   type BusinessSearchMatch,
 } from '../services/taxLookup';
 import type { BusinessRecord, SavedCustomer } from '../types/business';
 import {
-  buildSpreadsheetRow,
   formatTodayVi,
   isSameTaxCode,
   isValidVietnameseTaxCode,
   normalizeTaxCodeInput,
 } from '../utils/vietnameseMoney';
+import { CompanyCodeModal } from './CompanyCodeModal';
 import { ConfirmModal } from './ConfirmModal';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { BusinessResultForm } from './lookup/BusinessResultForm';
 import { CustomersTableSection } from './lookup/CustomersTableSection';
-import { GoogleSheetsConnectionCard } from './lookup/GoogleSheetsConnectionCard';
 import { NameMatchesList } from './lookup/NameMatchesList';
 
 export type SaveCustomerResult =
@@ -51,18 +49,8 @@ interface TaxLookupTabProps {
   isSyncingSheet: boolean;
   sheetSyncError: string | null;
   onGoogleLogin: () => Promise<unknown>;
-  onGoogleLogout: () => Promise<void>;
-  onSaveSheetUrl: (url: string, tab?: string) => void;
   onCreateNewSheet: () => Promise<string | null>;
-  onSelectSheetTab: (tabTitle: string) => void;
-  systemConfigSheetUrl: string;
-  systemConfigMeta: SheetMetadata | null;
-  isSyncingSystemConfig: boolean;
-  systemConfigError: string | null;
-  systemConfigLastSyncedAt: string | null;
-  onSaveSystemConfigSheetUrl: (url: string) => void;
-  onCreateNewSystemConfigSheet: () => void;
-  onSyncSystemConfigNow: () => void;
+  onOpenSettings: () => void;
   onCheckExistingTaxCode: (taxCode: string) => Promise<SavedCustomer | null>;
   onSaveCustomer: (
     customer: Omit<SavedCustomer, 'id' | 'rowNumber'>,
@@ -74,6 +62,7 @@ interface TaxLookupTabProps {
     id?: string;
     taxCode: string;
     companyName: string;
+    companyCode?: string;
     address: string;
     phone: string;
     email: string;
@@ -87,6 +76,61 @@ interface StatusBanner {
   action?: 'needs_auth' | 'needs_sheet';
 }
 
+const PENDING_LOOKUP_SESSION_KEY = 'alu_pending_lookup_v1';
+
+interface PendingLookupSnapshot {
+  taxInput: string;
+  record: BusinessRecord | null;
+  nameMatches: BusinessSearchMatch[];
+  lastSearchedName: string;
+  existingMatch: SavedCustomer | null;
+  dateAdded: string;
+}
+
+function loadPendingLookupSnapshot(): PendingLookupSnapshot | null {
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_LOOKUP_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const obj = parsed as Partial<PendingLookupSnapshot>;
+    return {
+      taxInput: typeof obj.taxInput === 'string' ? obj.taxInput : '',
+      record: obj.record ?? null,
+      nameMatches: Array.isArray(obj.nameMatches) ? obj.nameMatches : [],
+      lastSearchedName: typeof obj.lastSearchedName === 'string' ? obj.lastSearchedName : '',
+      existingMatch: obj.existingMatch ?? null,
+      dateAdded: typeof obj.dateAdded === 'string' && obj.dateAdded ? obj.dateAdded : formatTodayVi(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function savePendingLookupSnapshot(snapshot: PendingLookupSnapshot): void {
+  try {
+    const hasContent =
+      Boolean(snapshot.record) ||
+      snapshot.nameMatches.length > 0 ||
+      Boolean(snapshot.taxInput.trim());
+    if (!hasContent) {
+      window.sessionStorage.removeItem(PENDING_LOOKUP_SESSION_KEY);
+      return;
+    }
+    window.sessionStorage.setItem(PENDING_LOOKUP_SESSION_KEY, JSON.stringify(snapshot));
+  } catch {
+    // Ignore sessionStorage errors
+  }
+}
+
+function clearPendingLookupSnapshot(): void {
+  try {
+    window.sessionStorage.removeItem(PENDING_LOOKUP_SESSION_KEY);
+  } catch {
+    // Ignore sessionStorage errors
+  }
+}
+
 export function TaxLookupTab({
   customers,
   googleUserEmail,
@@ -97,18 +141,8 @@ export function TaxLookupTab({
   isSyncingSheet,
   sheetSyncError,
   onGoogleLogin,
-  onGoogleLogout,
-  onSaveSheetUrl,
   onCreateNewSheet,
-  onSelectSheetTab,
-  systemConfigSheetUrl,
-  systemConfigMeta,
-  isSyncingSystemConfig,
-  systemConfigError,
-  systemConfigLastSyncedAt,
-  onSaveSystemConfigSheetUrl,
-  onCreateNewSystemConfigSheet,
-  onSyncSystemConfigNow,
+  onOpenSettings,
   onCheckExistingTaxCode,
   onSaveCustomer,
   onDeleteCustomer,
@@ -119,22 +153,31 @@ export function TaxLookupTab({
   const inputRef = useRef<HTMLInputElement>(null);
   const customerSheetInputRef = useRef<HTMLInputElement>(null);
 
-  const [taxInput, setTaxInput] = useState('');
+  const initialPendingLookup = useMemo(() => loadPendingLookupSnapshot(), []);
+  const [taxInput, setTaxInput] = useState(() => initialPendingLookup?.taxInput ?? '');
   const [isLookingUp, setIsLookingUp] = useState(false);
   const [isCopyingRow, setIsCopyingRow] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [statusBanner, setStatusBanner] = useState<StatusBanner | null>(null);
 
-  const [record, setRecord] = useState<BusinessRecord | null>(null);
-  const [nameMatches, setNameMatches] = useState<BusinessSearchMatch[]>([]);
-  const [lastSearchedName, setLastSearchedName] = useState('');
-  const [existingMatch, setExistingMatch] = useState<SavedCustomer | null>(null);
-  const [dateAdded, setDateAdded] = useState<string>(formatTodayVi());
+  const [record, setRecord] = useState<BusinessRecord | null>(
+    () => initialPendingLookup?.record ?? null
+  );
+  const [nameMatches, setNameMatches] = useState<BusinessSearchMatch[]>(
+    () => initialPendingLookup?.nameMatches ?? []
+  );
+  const [lastSearchedName, setLastSearchedName] = useState(
+    () => initialPendingLookup?.lastSearchedName ?? ''
+  );
+  const [existingMatch, setExistingMatch] = useState<SavedCustomer | null>(
+    () => initialPendingLookup?.existingMatch ?? null
+  );
+  const [dateAdded, setDateAdded] = useState<string>(
+    () => initialPendingLookup?.dateAdded || formatTodayVi()
+  );
   const [addedBy, setAddedBy] = useState<string>(googleUserEmail || DEFAULT_USER_EMAIL);
   const [listFilter, setListFilter] = useState('');
-
-  const [sheetInput, setSheetInput] = useState<string>(sheetUrl);
 
   const [duplicateConfirm, setDuplicateConfirm] = useState<{
     existing: SavedCustomer;
@@ -142,16 +185,28 @@ export function TaxLookupTab({
   } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<SavedCustomer | null>(null);
   const [modalBusy, setModalBusy] = useState(false);
+  const [companyCodePrompt, setCompanyCodePrompt] = useState<{
+    mode: 'save' | 'overwrite';
+    payload: Omit<SavedCustomer, 'id' | 'rowNumber'>;
+    existing?: SavedCustomer;
+  } | null>(null);
+
+  useEffect(() => {
+    savePendingLookupSnapshot({
+      taxInput,
+      record,
+      nameMatches,
+      lastSearchedName,
+      existingMatch,
+      dateAdded,
+    });
+  }, [taxInput, record, nameMatches, lastSearchedName, existingMatch, dateAdded]);
 
   useEffect(() => {
     if (googleUserEmail) {
       setAddedBy(googleUserEmail);
     }
   }, [googleUserEmail]);
-
-  useEffect(() => {
-    setSheetInput(sheetUrl);
-  }, [sheetUrl]);
 
   const filteredCustomers = useMemo(() => {
     const q = normalizeSearchText(listFilter);
@@ -288,39 +343,57 @@ export function TaxLookupTab({
     const dataLocationLabel = isSheetConnected ? 'Google Sheet' : 'danh sách';
 
     if (res.ok && res.record) {
-      setRecord({
+      const nextRecord: BusinessRecord = {
         ...res.record,
         phone: existingInData?.phone || res.record.phone,
         email: existingInData?.email || res.record.email,
-      });
+        ...(existingInData?.companyCode ? { companyCode: existingInData.companyCode } : {}),
+        ...(existingInData?.customerFolder
+          ? { customerFolder: existingInData.customerFolder }
+          : {}),
+      };
+      setRecord(nextRecord);
+      const copied = await autoCopyCompanyInfo(nextRecord);
+      const copyNote = copied
+        ? ' Đã tự động sao chép thông tin công ty (dán trực tiếp vào Zalo/Viber).'
+        : '';
 
       if (existingInData) {
         setStatusBanner({
           kind: 'warning',
-          text: `MST ${existingInData.taxCode} đã có trong ${dataLocationLabel} tại dòng #${existingInData.rowNumber}, do ${existingInData.addedBy || 'chưa rõ'} đang quản lý. Không thể ghi thêm trùng lặp.`,
+          text: `MST ${existingInData.taxCode} đã có trong ${dataLocationLabel} tại dòng #${existingInData.rowNumber}, do ${existingInData.addedBy || 'chưa rõ'} đang quản lý. Không thể ghi thêm trùng lặp.${copyNote}`,
         });
       } else {
         setStatusBanner({
           kind: 'success',
-          text: `Đã tải thông tin doanh nghiệp ${res.record.companyName}. MST chưa có trong ${dataLocationLabel}, có thể lưu mới.`,
+          text: `Đã tải thông tin doanh nghiệp ${res.record.companyName}. MST chưa có trong ${dataLocationLabel}, có thể lưu mới.${copyNote}`,
         });
       }
     } else if (existingInData) {
-      setRecord({
+      const nextRecord: BusinessRecord = {
         taxCode: existingInData.taxCode,
         companyName: existingInData.companyName,
+        ...(existingInData.companyCode ? { companyCode: existingInData.companyCode } : {}),
+        ...(existingInData.customerFolder
+          ? { customerFolder: existingInData.customerFolder }
+          : {}),
         address: existingInData.address,
         phone: existingInData.phone,
         email: existingInData.email,
         status: existingInData.status || 'NNT đang hoạt động',
         source: 'Mẫu sẵn',
-      });
+      };
+      setRecord(nextRecord);
+      const copied = await autoCopyCompanyInfo(nextRecord);
+      const copyNote = copied
+        ? ' Đã tự động sao chép thông tin công ty (dán trực tiếp vào Zalo/Viber).'
+        : '';
       setStatusBanner({
         kind: 'warning',
-        text: `MST ${existingInData.taxCode} đã có trong ${dataLocationLabel} tại dòng #${existingInData.rowNumber}, do ${existingInData.addedBy || 'chưa rõ'} đang quản lý.`,
+        text: `MST ${existingInData.taxCode} đã có trong ${dataLocationLabel} tại dòng #${existingInData.rowNumber}, do ${existingInData.addedBy || 'chưa rõ'} đang quản lý.${copyNote}`,
       });
     } else if (fallbackInfo?.companyName) {
-      setRecord({
+      const nextRecord: BusinessRecord = {
         taxCode: normalized,
         companyName: fallbackInfo.companyName,
         address: fallbackInfo.address ?? '',
@@ -328,10 +401,15 @@ export function TaxLookupTab({
         email: '',
         status: 'NNT đang hoạt động',
         source: 'Nhập tay',
-      });
+      };
+      setRecord(nextRecord);
+      const copied = await autoCopyCompanyInfo(nextRecord);
+      const copyNote = copied
+        ? ' Đã tự động sao chép thông tin công ty (dán trực tiếp vào Zalo/Viber).'
+        : '';
       setStatusBanner({
         kind: 'info',
-        text: `Đã lấy MST ${normalized} & tên từ Cổng thông tin ĐKDN. VietQR chưa trả thêm địa chỉ — bạn có thể bổ sung trước khi lưu.`,
+        text: `Đã lấy MST ${normalized} & tên từ Cổng thông tin ĐKDN. VietQR chưa trả thêm địa chỉ — bạn có thể bổ sung trước khi lưu.${copyNote}`,
       });
     } else {
       setRecord({
@@ -378,6 +456,58 @@ export function TaxLookupTab({
     setRecord((prev) => (prev ? { ...prev, [field]: value } : prev));
   }
 
+  function buildCompanyInfoText(row: {
+    taxCode: string;
+    companyName: string;
+    address: string;
+  }): string {
+    return [
+      row.companyName.trim(),
+      row.taxCode.trim() ? `MST: ${row.taxCode.trim()}` : '',
+      row.address.trim() ? `Đ/C: ${row.address.trim()}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  async function writeTextToClipboardSafe(text: string): Promise<boolean> {
+    if (!text) return false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Fallback below when async lookup loses user-gesture clipboard permission
+    }
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', 'true');
+      textarea.style.position = 'fixed';
+      textarea.style.left = '-9999px';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      textarea.setSelectionRange(0, text.length);
+      const ok = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async function autoCopyCompanyInfo(row: {
+    taxCode: string;
+    companyName: string;
+    address: string;
+  }): Promise<boolean> {
+    const companyInfo = buildCompanyInfoText(row);
+    if (!companyInfo) return false;
+    return writeTextToClipboardSafe(companyInfo);
+  }
+
   async function copyRowToClipboard(row: {
     dateAdded: string;
     addedBy: string;
@@ -388,18 +518,20 @@ export function TaxLookupTab({
     email: string;
   }) {
     setIsCopyingRow(true);
-    const tsv = buildSpreadsheetRow(row);
+    const companyInfo = buildCompanyInfoText(row);
     try {
-      await navigator.clipboard.writeText(tsv);
-      setStatusBanner({
-        kind: 'success',
-        text: `Đã sao chép dòng của MST ${row.taxCode || '(trống)'} — sẵn sàng dán (Ctrl+V) vào Google Sheet hoặc Excel.`,
-      });
-    } catch {
-      setStatusBanner({
-        kind: 'error',
-        text: 'Trình duyệt chưa cấp quyền clipboard. Vui lòng thử lại hoặc dùng nút Xuất CSV.',
-      });
+      const ok = await writeTextToClipboardSafe(companyInfo);
+      if (ok) {
+        setStatusBanner({
+          kind: 'success',
+          text: `Đã sao chép thông tin công ty (tên, MST:, Đ/C:) — sẵn sàng dán (Ctrl+V).`,
+        });
+      } else {
+        setStatusBanner({
+          kind: 'error',
+          text: 'Trình duyệt chưa cấp quyền clipboard. Vui lòng thử lại hoặc dùng nút Xuất CSV.',
+        });
+      }
     } finally {
       setIsCopyingRow(false);
     }
@@ -407,11 +539,15 @@ export function TaxLookupTab({
 
   function buildCurrentPayload(): Omit<SavedCustomer, 'id' | 'rowNumber'> | null {
     if (!record) return null;
+    const companyCode = (record.companyCode ?? '').trim();
+    const customerFolder = (record.customerFolder ?? '').trim();
     return {
       dateAdded: dateAdded || formatTodayVi(),
       addedBy: addedBy.trim() || googleUserEmail || DEFAULT_USER_EMAIL,
       taxCode: record.taxCode.trim(),
       companyName: record.companyName.trim(),
+      ...(companyCode ? { companyCode } : {}),
+      ...(customerFolder ? { customerFolder } : {}),
       address: record.address.trim(),
       phone: record.phone.trim(),
       email: record.email.trim(),
@@ -419,27 +555,29 @@ export function TaxLookupTab({
     };
   }
 
-  async function handleSaveCurrent() {
-    const payload = buildCurrentPayload();
-    if (!payload) return;
-    if (!payload.taxCode || !payload.companyName) {
-      setStatusBanner({
-        kind: 'error',
-        text: 'Vui lòng nhập đầy đủ Mã số thuế và Tên công ty trước khi thêm vào danh sách.',
-      });
-      return;
-    }
-
+  async function executeSavePayload(payload: Omit<SavedCustomer, 'id' | 'rowNumber'>) {
     setIsSaving(true);
     const result = await onSaveCustomer(payload);
     setIsSaving(false);
 
     if (result.status === 'appended_sheet') {
+      clearPendingLookupSnapshot();
+      setRecord(null);
+      setNameMatches([]);
+      setExistingMatch(null);
+      setTaxInput('');
+      setLastSearchedName('');
       setStatusBanner({
         kind: 'success',
         text: `Đã ghi "${payload.companyName}" vào dòng #${result.rowNumber} trên Google Sheet (${result.sheetTitle}).`,
       });
     } else if (result.status === 'updated_sheet') {
+      clearPendingLookupSnapshot();
+      setRecord(null);
+      setNameMatches([]);
+      setExistingMatch(null);
+      setTaxInput('');
+      setLastSearchedName('');
       setStatusBanner({
         kind: 'success',
         text: `Đã cập nhật "${payload.companyName}" tại dòng #${result.rowNumber} trên Google Sheet (${result.sheetTitle}).`,
@@ -451,6 +589,12 @@ export function TaxLookupTab({
         text: `Không thể thêm mới: MST ${result.existingCustomer.taxCode} đã có trong dữ liệu tại dòng #${result.existingCustomer.rowNumber}, do ${result.existingCustomer.addedBy || 'chưa rõ'} đang quản lý.`,
       });
     } else if (result.status === 'local_only') {
+      clearPendingLookupSnapshot();
+      setRecord(null);
+      setNameMatches([]);
+      setExistingMatch(null);
+      setTaxInput('');
+      setLastSearchedName('');
       setStatusBanner({
         kind: 'info',
         text:
@@ -464,6 +608,40 @@ export function TaxLookupTab({
     }
   }
 
+  async function handleSaveCurrent() {
+    const payload = buildCurrentPayload();
+    if (!payload) return;
+    if (!payload.taxCode || !payload.companyName) {
+      setStatusBanner({
+        kind: 'error',
+        text: 'Vui lòng nhập đầy đủ Mã số thuế và Tên công ty trước khi thêm vào danh sách.',
+      });
+      return;
+    }
+    if (!payload.companyCode?.trim()) {
+      setCompanyCodePrompt({ mode: 'save', payload });
+      return;
+    }
+    await executeSavePayload(payload);
+  }
+
+  async function handleConfirmCompanyCodePrompt(companyCode: string) {
+    if (!companyCodePrompt) return;
+    const cleaned = companyCode.trim();
+    updateField('companyCode', cleaned);
+    const nextPayload: Omit<SavedCustomer, 'id' | 'rowNumber'> = {
+      ...companyCodePrompt.payload,
+      companyCode: cleaned,
+    };
+    const promptState = companyCodePrompt;
+    setCompanyCodePrompt(null);
+    if (promptState.mode === 'overwrite' && promptState.existing) {
+      setDuplicateConfirm({ existing: promptState.existing, payload: nextPayload });
+      return;
+    }
+    await executeSavePayload(nextPayload);
+  }
+
   async function handleConfirmOverwriteDuplicate() {
     if (!duplicateConfirm) return;
     setModalBusy(true);
@@ -474,6 +652,12 @@ export function TaxLookupTab({
     setDuplicateConfirm(null);
 
     if (result.status === 'updated_sheet') {
+      clearPendingLookupSnapshot();
+      setRecord(null);
+      setNameMatches([]);
+      setExistingMatch(null);
+      setTaxInput('');
+      setLastSearchedName('');
       setStatusBanner({
         kind: 'success',
         text: `Đã cập nhật đè dòng #${result.rowNumber} trên Google Sheet (${result.sheetTitle}).`,
@@ -512,31 +696,6 @@ export function TaxLookupTab({
     });
   }
 
-  function handleSaveSheetUrlSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    const trimmed = sheetInput.trim();
-    if (!trimmed) {
-      onSaveSheetUrl('');
-      setStatusBanner({
-        kind: 'info',
-        text: 'Đã gỡ liên kết Google Sheet Danh sách khách hàng.',
-      });
-      return;
-    }
-    if (!/^https:\/\/.+/.test(trimmed)) {
-      setStatusBanner({
-        kind: 'error',
-        text: 'Link Google Sheet Danh sách khách hàng cần bắt đầu bằng https:// (ví dụ: https://docs.google.com/spreadsheets/d/...).',
-      });
-      return;
-    }
-    onSaveSheetUrl(trimmed);
-    setStatusBanner({
-      kind: 'success',
-      text: 'Đã lưu và ghi nhớ link Google Sheet Danh sách khách hàng.',
-    });
-  }
-
   async function handleCreateSheetClick() {
     const createdUrl = await onCreateNewSheet();
     if (createdUrl) {
@@ -553,11 +712,8 @@ export function TaxLookupTab({
       <section className="border-b border-[#DCE6EA] py-8 sm:py-10">
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div className="max-w-2xl">
-            <p className="text-xs font-semibold tracking-wide text-[#0F8C7D]">
-              Tra cứu doanh nghiệp
-            </p>
-            <h1 className="mt-1.5 text-3xl font-bold tracking-tight text-[#16232E] [text-wrap:balance] sm:text-4xl">
-              Mã số thuế
+            <h1 className="text-3xl font-bold tracking-tight text-[#16232E] [text-wrap:balance] sm:text-4xl">
+              TRA CỨU THÔNG TIN DOANH NGHIỆP
             </h1>
             <p className="mt-2.5 text-sm leading-6 text-[#556877]">
               Nhập mã số thuế hoặc tên doanh nghiệp để tra cứu thông tin pháp nhân, bổ sung liên hệ nếu cần và lưu thẳng một dòng vào Google Sheet dùng chung.
@@ -616,20 +772,6 @@ export function TaxLookupTab({
             className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#556877]"
           >
             <span>Nhập MST hoặc chỉ cần gõ từ khóa tên công ty (không cần ghi đầy đủ).</span>
-            <span aria-hidden="true">·</span>
-            <span>Thử nhanh:</span>
-            {SAMPLE_TAX_CODES.map((item, idx) => (
-              <span key={item.code} className="inline-flex items-center gap-2">
-                {idx > 0 && <span aria-hidden="true">·</span>}
-                <button
-                  type="button"
-                  onClick={() => void runLookup(item.code)}
-                  className="font-mono font-medium text-[#0F8C7D] underline-offset-4 hover:underline"
-                >
-                  {item.code} ({item.label})
-                </button>
-              </span>
-            ))}
           </div>
         </form>
       </section>
@@ -684,14 +826,11 @@ export function TaxLookupTab({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  customersSectionRef.current?.scrollIntoView({ behavior: 'smooth' });
-                  customerSheetInputRef.current?.focus();
-                }}
+                onClick={onOpenSettings}
                 className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#DCE6EA] bg-white px-3 text-xs font-medium text-[#16232E] hover:bg-[#EFF5F7] whitespace-nowrap shrink-0"
               >
                 <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Dán link Sheet có sẵn</span>
+                <span>Dán link tại Cài đặt</span>
               </button>
             </div>
           )}
@@ -741,12 +880,21 @@ export function TaxLookupTab({
             if (!activeDuplicate) return;
             const payload = buildCurrentPayload();
             if (!payload) return;
+            if (!payload.companyCode?.trim()) {
+              setCompanyCodePrompt({
+                mode: 'overwrite',
+                existing: activeDuplicate,
+                payload,
+              });
+              return;
+            }
             setDuplicateConfirm({ existing: activeDuplicate, payload });
           }}
           onUseCustomerForQuote={() =>
             onUseCustomerForQuote({
               taxCode: record.taxCode,
               companyName: record.companyName,
+              ...(record.companyCode?.trim() ? { companyCode: record.companyCode.trim() } : {}),
               address: record.address,
               phone: record.phone,
               email: record.email,
@@ -756,32 +904,6 @@ export function TaxLookupTab({
       )}
 
       <section ref={customersSectionRef} className="pt-8" aria-labelledby="recent-heading">
-        <GoogleSheetsConnectionCard
-          customerSheetInputRef={customerSheetInputRef}
-          googleUserEmail={googleUserEmail}
-          needsAuth={needsAuth}
-          isLoggingIn={isLoggingIn}
-          sheetUrl={sheetUrl}
-          sheetInput={sheetInput}
-          sheetMeta={sheetMeta}
-          isSyncingSheet={isSyncingSheet}
-          sheetSyncError={sheetSyncError}
-          onGoogleLogin={onGoogleLogin}
-          onGoogleLogout={onGoogleLogout}
-          onChangeSheetInput={setSheetInput}
-          onSubmitSheetUrl={handleSaveSheetUrlSubmit}
-          onCreateNewSheet={() => void handleCreateSheetClick()}
-          onSelectSheetTab={onSelectSheetTab}
-          systemConfigSheetUrl={systemConfigSheetUrl}
-          systemConfigMeta={systemConfigMeta}
-          isSyncingSystemConfig={isSyncingSystemConfig}
-          systemConfigError={systemConfigError}
-          systemConfigLastSyncedAt={systemConfigLastSyncedAt}
-          onSaveSystemConfigSheetUrl={onSaveSystemConfigSheetUrl}
-          onCreateNewSystemConfigSheet={onCreateNewSystemConfigSheet}
-          onSyncSystemConfigNow={onSyncSystemConfigNow}
-        />
-
         <CustomersTableSection
           customers={customers}
           filteredCustomers={filteredCustomers}
@@ -798,6 +920,7 @@ export function TaxLookupTab({
           onCopyRow={(c) => void copyRowToClipboard(c)}
           onUseCustomerForQuote={onUseCustomerForQuote}
           onDeleteRequest={setDeleteTarget}
+          onOpenSettings={onOpenSettings}
         />
       </section>
 
@@ -838,6 +961,18 @@ export function TaxLookupTab({
         busy={modalBusy}
         onConfirm={() => void handleConfirmDelete()}
         onCancel={() => setDeleteTarget(null)}
+      />
+
+      <CompanyCodeModal
+        open={Boolean(companyCodePrompt)}
+        companyName={companyCodePrompt?.payload.companyName ?? ''}
+        taxCode={companyCodePrompt?.payload.taxCode ?? ''}
+        confirmLabel={
+          companyCodePrompt?.mode === 'overwrite' ? 'Cập nhật KH & Tiếp tục' : 'Lưu KH'
+        }
+        busy={isSaving}
+        onConfirm={handleConfirmCompanyCodePrompt}
+        onCancel={() => setCompanyCodePrompt(null)}
       />
     </div>
   );

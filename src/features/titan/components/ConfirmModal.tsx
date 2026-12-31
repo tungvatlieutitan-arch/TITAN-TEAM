@@ -4,10 +4,12 @@ interface ConfirmModalProps {
   open: boolean;
   title: string;
   description: string;
+  errorText?: string | null;
   confirmLabel: string;
   secondaryActionLabel?: string;
   variant?: 'danger' | 'primary';
   busy?: boolean;
+  wide?: boolean;
   onConfirm: () => void;
   onSecondaryAction?: () => void;
   onCancel: () => void;
@@ -17,10 +19,12 @@ export function ConfirmModal({
   open,
   title,
   description,
+  errorText,
   confirmLabel,
   secondaryActionLabel,
   variant = 'primary',
   busy = false,
+  wide = false,
   onConfirm,
   onSecondaryAction,
   onCancel,
@@ -34,7 +38,9 @@ export function ConfirmModal({
       aria-modal="true"
       aria-labelledby="confirm-modal-title"
     >
-      <div className="w-full max-w-md rounded-xl border border-[#DCE6EA] bg-white p-6 shadow-xl">
+      <div
+        className={`w-full ${wide ? 'max-w-xl' : 'max-w-md'} rounded-xl border border-[#DCE6EA] bg-white p-6 shadow-xl`}
+      >
         <div className="flex items-start gap-3">
           <div
             className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
@@ -45,11 +51,16 @@ export function ConfirmModal({
           >
             <AlertTriangle className="h-5 w-5" aria-hidden="true" />
           </div>
-          <div>
+          <div className="min-w-0">
             <h3 id="confirm-modal-title" className="text-base font-semibold text-[#16232E]">
               {title}
             </h3>
             <p className="mt-1.5 text-sm leading-6 text-[#556877]">{description}</p>
+            {errorText && (
+              <p className="mt-2.5 rounded-lg border border-[#F5CFC9] bg-[#FDF2F0] px-3 py-2 text-xs leading-5 text-[#9B291C]">
+                {errorText}
+              </p>
+            )}
           </div>
         </div>
 

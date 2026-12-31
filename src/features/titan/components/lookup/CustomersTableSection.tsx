@@ -28,6 +28,7 @@ interface CustomersTableSectionProps {
   onCopyRow: (customer: SavedCustomer) => void;
   onUseCustomerForQuote: (customer: SavedCustomer) => void;
   onDeleteRequest: (customer: SavedCustomer) => void;
+  onOpenSettings?: () => void;
 }
 
 export function CustomersTableSection({
@@ -45,6 +46,7 @@ export function CustomersTableSection({
   onCopyRow,
   onUseCustomerForQuote,
   onDeleteRequest,
+  onOpenSettings,
 }: CustomersTableSectionProps) {
   return (
     <>
@@ -57,7 +59,7 @@ export function CustomersTableSection({
           <p className="mt-1 text-sm text-[#556877]">
             {isSheetConnected
               ? `Đang hiển thị dữ liệu trực tiếp từ tab "${sheetMeta?.sheetTitle || 'Khách hàng'}" trên Google Sheet.`
-              : 'Đang hiển thị dữ liệu cục bộ — kết nối Google Sheet ở trên để đồng bộ hai chiều.'}
+              : 'Đang hiển thị dữ liệu cục bộ — vào tab CÀI ĐẶT để kết nối Google Sheet.'}
           </p>
         </div>
 
@@ -106,14 +108,14 @@ export function CustomersTableSection({
               </a>
               <button
                 type="button"
-                title="Đổi link Google Sheet"
-                aria-label="Đổi link Google Sheet"
+                title="Mở Cài đặt Google Sheet"
+                aria-label="Mở Cài đặt Google Sheet"
                 onClick={() => {
-                  customerSheetInputRef.current?.focus();
-                  customerSheetInputRef.current?.scrollIntoView({
-                    behavior: 'smooth',
-                    block: 'center',
-                  });
+                  if (onOpenSettings) {
+                    onOpenSettings();
+                  } else {
+                    customerSheetInputRef.current?.focus();
+                  }
                 }}
                 className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-[#DCE6EA] bg-white text-[#556877] transition-colors hover:bg-[#EFF5F7] hover:text-[#16232E]"
               >
@@ -124,16 +126,16 @@ export function CustomersTableSection({
             <button
               type="button"
               onClick={() => {
-                customerSheetInputRef.current?.focus();
-                customerSheetInputRef.current?.scrollIntoView({
-                  behavior: 'smooth',
-                  block: 'center',
-                });
+                if (onOpenSettings) {
+                  onOpenSettings();
+                } else {
+                  customerSheetInputRef.current?.focus();
+                }
               }}
               className="inline-flex h-10 items-center gap-2 rounded-lg border border-[#0F8C7D] bg-[#EBF7F5] px-3.5 text-sm font-medium text-[#0F8C7D] transition-colors hover:bg-[#D8F0EC] whitespace-nowrap shrink-0"
             >
               <FileSpreadsheet className="h-4 w-4" aria-hidden="true" />
-              <span>Mở Google Sheet</span>
+              <span>Kết nối Sheet</span>
             </button>
           )}
         </div>
@@ -157,6 +159,9 @@ export function CustomersTableSection({
                   Mã số thuế
                 </th>
                 <th scope="col" className="whitespace-nowrap px-4 py-3">
+                  Mã DN
+                </th>
+                <th scope="col" className="whitespace-nowrap px-4 py-3">
                   Tên công ty
                 </th>
                 <th scope="col" className="whitespace-nowrap px-4 py-3">
@@ -167,6 +172,9 @@ export function CustomersTableSection({
                 </th>
                 <th scope="col" className="whitespace-nowrap px-4 py-3">
                   Email
+                </th>
+                <th scope="col" className="whitespace-nowrap px-4 py-3">
+                  Thư mục KH
                 </th>
                 <th scope="col" className="whitespace-nowrap px-4 py-3 text-right">
                   Thao tác
@@ -191,6 +199,9 @@ export function CustomersTableSection({
                   <td className="whitespace-nowrap px-4 py-3 font-mono font-medium text-[#16232E] tabular-nums">
                     {c.taxCode}
                   </td>
+                  <td className="whitespace-nowrap px-4 py-3 font-mono text-xs font-semibold text-[#0F8C7D]">
+                    {c.companyCode || <span className="font-sans font-normal text-[#C93B2B]">Chưa đặt</span>}
+                  </td>
                   <td className="max-w-64 px-4 py-3 font-medium text-[#16232E]">
                     <span className="line-clamp-2">{c.companyName}</span>
                   </td>
@@ -203,11 +214,14 @@ export function CustomersTableSection({
                   <td className="max-w-52 truncate px-4 py-3 text-xs text-[#556877]">
                     {c.email || '—'}
                   </td>
+                  <td className="max-w-44 truncate px-4 py-3 text-xs text-[#16232E]">
+                    {c.customerFolder || <span className="text-[#8496A4]">—</span>}
+                  </td>
                   <td className="whitespace-nowrap px-4 py-3 text-right">
                     <div className="inline-flex items-center gap-1.5">
                       <button
                         type="button"
-                        title="Sao chép dòng cho Google Sheet"
+                        title="Sao chép thông tin Công ty"
                         onClick={() => onCopyRow(c)}
                         className="inline-flex h-8 items-center gap-1 rounded-md border border-[#DCE6EA] bg-white px-2.5 text-xs font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] whitespace-nowrap shrink-0"
                       >

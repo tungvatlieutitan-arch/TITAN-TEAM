@@ -3,7 +3,11 @@ import { useEffect, useState } from 'react';
 import { DEFAULT_QUOTATION_DEFAULTS } from '../../services/taxLookup';
 import type { QuotationDraft, SellerProfile } from '../../types/business';
 import { formatVnd } from '../../utils/vietnameseMoney';
-import { computeLineAmounts, formatViDateFromIso } from './quotationHelpers';
+import {
+  computeLineAmounts,
+  formatViDateFromIso,
+  type DocumentTotals,
+} from './quotationHelpers';
 
 interface QuotationPreviewProps {
   printSheetRef: React.RefObject<HTMLElement | null>;
@@ -11,10 +15,12 @@ interface QuotationPreviewProps {
   quoteItemRowRefs: React.RefObject<Record<string, HTMLTableRowElement | null>>;
   draft: QuotationDraft;
   seller: SellerProfile;
-  totals: { grandTotal: number; amountInWords: string };
+  totals: DocumentTotals & { amountInWords: string };
   pageBreakPositions: number[];
   defaultPageHeightPx: number;
   sheetHeightPx: number;
+  compactPaired?: boolean;
+  previewScale?: number;
   onDragPageBreak?: (index: number, nextTopPx: number) => void;
 }
 
@@ -28,6 +34,8 @@ export function QuotationPreview({
   pageBreakPositions,
   defaultPageHeightPx,
   sheetHeightPx,
+  compactPaired = false,
+  previewScale = 1,
   onDragPageBreak,
 }: QuotationPreviewProps) {
   const [draggingIdx, setDraggingIdx] = useState<number | null>(null);
@@ -38,7 +46,8 @@ export function QuotationPreview({
       const sheetEl = printSheetRef.current;
       if (!sheetEl) return;
       const top = sheetEl.getBoundingClientRect().top;
-      onDragPageBreak?.(draggingIdx, Math.round(e.clientY - top));
+      const safeScale = previewScale > 0.1 ? previewScale : 1;
+      onDragPageBreak?.(draggingIdx, Math.round((e.clientY - top) / safeScale));
     };
     const handleUp = () => {
       setDraggingIdx(null);
@@ -51,7 +60,7 @@ export function QuotationPreview({
       window.removeEventListener('pointerup', handleUp);
       window.removeEventListener('pointercancel', handleUp);
     };
-  }, [draggingIdx, onDragPageBreak, printSheetRef]);
+  }, [draggingIdx, onDragPageBreak, previewScale, printSheetRef]);
 
   const lastBreak = pageBreakPositions[pageBreakPositions.length - 1] ?? 0;
   const hasTrailingPage =
@@ -64,10 +73,16 @@ export function QuotationPreview({
         : pageBreakPositions.length;
 
   return (
-    <div className="relative mx-auto w-full min-w-0 max-w-[794px] flex-1">
+    <div
+      className={
+        compactPaired
+          ? 'relative w-full min-w-[720px] max-w-[794px] flex-1'
+          : 'relative mx-auto w-[794px] shrink-0'
+      }
+    >
       <article
         ref={printSheetRef}
-        className="print-sheet w-full rounded-xl border border-[#DCE6EA] bg-white p-5 text-[#16232E] shadow-xs sm:p-6"
+        className="print-sheet w-full rounded-xl border border-[#DCE6EA] bg-white p-6 text-[#16232E] shadow-xs"
       >
         {/* Seller Header */}
         <header className="flex items-start justify-between gap-4 border-b border-[#DCE6EA] pb-4">
@@ -88,15 +103,23 @@ export function QuotationPreview({
               />
             )}
             <div className="space-y-0.5">
-              <h3 className="text-sm font-bold leading-snug text-[#16232E]">
+              <h3 className="text-xl font-bold leading-snug text-[#16232E]">
                 {seller.companyName || 'TÊN ĐƠN VỊ BÁO GIÁ'}
               </h3>
               <p className="text-xs text-[#556877]">
                 MST: <span className="font-mono tabular-nums">{seller.taxCode || '—'}</span>
               </p>
-              <p className="text-xs text-[#556877]">
+              <p className="text-xs text-[#556877] whitespace-pre-line">
                 Địa chỉ: {seller.address || '—'}
               </p>
+              {seller.warehouseAddress?.trim() && (
+                <p
+                  className="text-xs whitespace-pre-wrap"
+                  style={{ color: seller.warehouseAddressColor || '#556877' }}
+                >
+                  {seller.warehouseAddress}
+                </p>
+              )}
               {(seller.email || seller.website?.trim()) && (
                 <p className="text-xs text-[#556877]">
                   {seller.email ? `Email: ${seller.email}` : null}
@@ -104,9 +127,24 @@ export function QuotationPreview({
                   {seller.website?.trim() ? `Website: ${seller.website.trim()}` : null}
                 </p>
               )}
-              {seller.phone && (
-                <p className="text-xs text-[#556877]">
-                  Tel: <span className="font-mono">{seller.phone}</span>
+              {(seller.salespersonName?.trim() || seller.phone?.trim()) && (
+                <p
+                  className="text-xs"
+                  style={{ color: seller.phoneColor || '#556877' }}
+                >
+                  {seller.salespersonName?.trim() && seller.phone?.trim() ? (
+                    <>
+                      <span>{seller.salespersonName.trim()}</span>
+                      {' - '}
+                      <span className="font-mono">{seller.phone.trim()}</span>
+                    </>
+                  ) : seller.salespersonName?.trim() ? (
+                    <span>{seller.salespersonName.trim()}</span>
+                  ) : (
+                    <>
+                      Tel: <span className="font-mono">{seller.phone.trim()}</span>
+                    </>
+                  )}
                 </p>
               )}
             </div>
@@ -122,8 +160,12 @@ export function QuotationPreview({
             Số: <span className="font-mono font-semibold text-[#16232E]">{draft.quoteNumber}</span>
             <span aria-hidden="true"> · </span>
             Ngày: <span className="font-mono tabular-nums">{formatViDateFromIso(draft.quoteDate)}</span>
-            <span aria-hidden="true"> · </span>
-            Hiệu lực {draft.validDays} ngày
+            {draft.validDays > 0 && (
+              <>
+                <span aria-hidden="true"> · </span>
+                Hiệu lực {draft.validDays} ngày
+              </>
+            )}
           </p>
         </div>
 
@@ -178,7 +220,7 @@ export function QuotationPreview({
         </div>
 
         {/* Items Table */}
-        <div className="overflow-x-auto">
+        <div className="overflow-visible">
           <table className="w-full border-collapse text-xs">
             <thead>
               <tr
@@ -186,9 +228,9 @@ export function QuotationPreview({
                 className="border-y border-[#16232E]/20 bg-[#EFF5F7] text-left font-semibold text-[#16232E]"
               >
                 <th className="w-8 px-1.5 py-2 text-center">STT</th>
-                <th className="px-1.5 py-2">Tên hàng hóa / Quy cách</th>
-                <th className="w-11 px-1 py-2 text-center">ĐVT</th>
+                <th className="min-w-[160px] px-1.5 py-2">Tên hàng hóa / Quy cách</th>
                 <th className="w-11 px-1 py-2 text-right">SL</th>
+                <th className="w-11 px-1 py-2 text-center">ĐVT</th>
                 <th className="w-20 px-1.5 py-2 text-right">Đơn giá</th>
                 <th className="w-24 px-1.5 py-2 text-right">Thuế VAT</th>
                 <th className="w-24 px-1.5 py-2 text-right">Thành tiền</th>
@@ -197,7 +239,7 @@ export function QuotationPreview({
             </thead>
             <tbody>
               {draft.items.map((item, idx) => {
-                const { vatRate, vatIncluded, vatAmount, lineTotal } = computeLineAmounts(
+                const { baseAmount, vatRate, vatIncluded } = computeLineAmounts(
                   item,
                   draft.vatRate
                 );
@@ -215,31 +257,26 @@ export function QuotationPreview({
                     <td className="px-2 py-2 font-medium text-[#16232E]">
                       {item.name || 'Chưa nhập tên hạng mục'}
                     </td>
+                    <td className="px-2 py-2 text-right font-mono tabular-nums">
+                      {formatVnd(item.quantity)}
+                    </td>
                     <td className="px-2 py-2 text-center text-[#556877]">
                       {item.unit || '—'}
                     </td>
                     <td className="px-2 py-2 text-right font-mono tabular-nums">
-                      {formatVnd(item.quantity)}
-                    </td>
-                    <td className="px-2 py-2 text-right font-mono tabular-nums">
                       {formatVnd(item.unitPrice)}
                     </td>
-                    <td className="px-2 py-2 text-right text-[#16232E]">
+                    <td className="px-2 py-2 text-right text-[#16232E] whitespace-nowrap">
                       {vatIncluded ? (
                         <span className="font-medium text-[#0F8C7D]">
                           Đã gồm VAT {vatRate}%
                         </span>
                       ) : (
-                        <div className="leading-tight text-right">
-                          <div className="font-mono font-medium tabular-nums">{vatRate}%</div>
-                          <div className="text-[11px] font-mono text-[#556877] tabular-nums">
-                            {formatVnd(vatAmount)}
-                          </div>
-                        </div>
+                        <span className="font-mono font-medium tabular-nums">{vatRate}%</span>
                       )}
                     </td>
                     <td className="px-2 py-2 text-right font-mono font-semibold tabular-nums">
-                      {formatVnd(lineTotal)}
+                      {formatVnd(baseAmount)}
                     </td>
                     <td className="px-2 py-2 text-center text-[11px] text-[#556877] whitespace-pre-line">
                       {item.itemNote?.trim() || ''}
@@ -249,23 +286,45 @@ export function QuotationPreview({
               })}
             </tbody>
             <tfoot>
-              <tr className="text-xs text-[#556877]">
-                <td colSpan={6} className="px-2 pt-3 pb-1 text-right">
-                  Tổng cộng tiền hàng:
-                </td>
-                <td className="px-2 pt-3 pb-1 text-right font-mono font-medium text-[#16232E] tabular-nums whitespace-nowrap">
-                  {formatVnd(totals.grandTotal)} đ
-                </td>
-                <td />
-              </tr>
-              <tr className="text-sm font-bold text-[#0F8C7D]">
+              <tr className="text-xs font-medium text-[#556877]">
                 <td
                   colSpan={6}
-                  className="border-t border-[#16232E]/20 px-2 pt-1.5 pb-1 text-right"
+                  className="border-t border-[#16232E]/20 px-2 pt-2.5 pb-1 text-right"
                 >
+                  Cộng tiền hàng (chưa VAT):
+                </td>
+                <td className="border-t border-[#16232E]/20 px-2 pt-2.5 pb-1 text-right font-mono font-semibold text-[#16232E] tabular-nums whitespace-nowrap">
+                  {formatVnd(totals.subtotal)} đ
+                </td>
+                <td className="border-t border-[#16232E]/20" />
+              </tr>
+              {totals.vatRows.map((row) => (
+                <tr key={row.rate} className="text-xs font-medium text-[#556877]">
+                  <td colSpan={6} className="px-2 py-0.5 text-right">
+                    Thuế GTGT ({row.rate}%):
+                  </td>
+                  <td className="px-2 py-0.5 text-right font-mono text-[#16232E] tabular-nums whitespace-nowrap">
+                    {row.hasExcluded ? (
+                      <>
+                        {formatVnd(row.vatAmount)} đ
+                        {row.hasIncluded && (
+                          <span className="ml-1 font-sans text-[10px] font-normal text-[#0F8C7D]">
+                            (một số mục đã gồm)
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="font-sans font-medium text-[#0F8C7D]">Đã gồm</span>
+                    )}
+                  </td>
+                  <td />
+                </tr>
+              ))}
+              <tr className="text-sm font-bold text-[#0F8C7D]">
+                <td colSpan={6} className="px-2 pt-1.5 pb-1 text-right">
                   Tổng thanh toán:
                 </td>
-                <td className="border-t border-[#16232E]/20 px-2 pt-1.5 pb-1 text-right font-mono tabular-nums whitespace-nowrap">
+                <td className="px-2 pt-1.5 pb-1 text-right font-mono tabular-nums whitespace-nowrap">
                   {formatVnd(totals.grandTotal)} đ
                 </td>
                 <td />
@@ -281,25 +340,42 @@ export function QuotationPreview({
 
         {/* Bank Info & Notes */}
         <div className="mt-4 space-y-2 border-t border-[#DCE6EA] pt-3 text-xs text-[#556877]">
-          {seller.bankAccount && (
-            <div className="leading-5">
-              <div className="font-semibold text-[#16232E]">Thông tin chuyển khoản:</div>
-              <div className="mt-0.5 space-y-0.5 pl-2">
-                <div>
-                  STK:{' '}
-                  <span className="font-mono font-semibold text-[#16232E]">
-                    {seller.bankAccount}
-                  </span>
-                  {seller.bankName ? ` — Ngân hàng: ${seller.bankName}` : ''}
+          {seller.bankAccount &&
+            (() => {
+              const sharedBankColor = seller.bankNameColor || seller.bankAccountColor || '';
+              return (
+                <div className="leading-5">
+                  <div className="font-semibold text-[#16232E]">Thông tin chuyển khoản:</div>
+                  <div
+                    className="mt-0.5 space-y-0.5 pl-2"
+                    style={sharedBankColor ? { color: sharedBankColor } : undefined}
+                  >
+                    <div>
+                      STK:{' '}
+                      <span
+                        className="font-mono font-semibold"
+                        style={{ color: sharedBankColor || '#16232E' }}
+                      >
+                        {seller.bankAccount}
+                      </span>
+                      {seller.bankName ? ` — ${seller.bankName}` : ''}
+                    </div>
+                    {seller.bankOwner && <div>Chủ TK: {seller.bankOwner}</div>}
+                  </div>
                 </div>
-                {seller.bankOwner && <div>Chủ TK: {seller.bankOwner}</div>}
-              </div>
-            </div>
-          )}
-          {draft.notes && (
+              );
+            })()}
+          {(draft.highlightNotes?.trim() || draft.notes?.trim()) && (
             <div className="leading-5">
               <div className="font-semibold text-[#16232E]">Ghi chú:</div>
-              <div className="mt-0.5 whitespace-pre-line">{draft.notes}</div>
+              {draft.highlightNotes?.trim() && (
+                <div className="mt-0.5 whitespace-pre-line font-medium text-[#DC2626]">
+                  {draft.highlightNotes}
+                </div>
+              )}
+              {draft.notes?.trim() && (
+                <div className="mt-0.5 whitespace-pre-line">{draft.notes}</div>
+              )}
             </div>
           )}
         </div>
@@ -314,40 +390,50 @@ export function QuotationPreview({
           <div className="flex flex-col items-center">
             <p className="font-semibold text-[#16232E]">Đại diện Bên báo giá</p>
             <p className="mt-0.5 text-[11px] text-[#556877]">(Ký, đóng dấu và ghi rõ họ tên)</p>
-            {seller.showStamp ? (
-              <div className="flex min-h-24 w-full items-center justify-center py-2">
-                {seller.stampDataUrl ? (
-                  <img
-                    src={seller.stampDataUrl}
-                    alt="Logo mộc công ty"
-                    referrerPolicy="no-referrer"
-                    style={{
-                      height: `${Math.round((96 * (seller.stampScale ?? 100)) / 100)}px`,
-                      width: 'auto',
-                      maxWidth: 'none',
-                      transform: `translate(${seller.stampOffsetX ?? 18}px, ${seller.stampOffsetY ?? 0}px)`,
-                    }}
-                    className="object-contain"
+            {(() => {
+              const effectiveShowStamp =
+                draft.showStamp !== undefined ? draft.showStamp : Boolean(seller.showStamp);
+              const effectiveSignerTopGap =
+                draft.signerTopGap !== undefined ? draft.signerTopGap : (seller.signerTopGap ?? 48);
+              const effectiveSignerTitle =
+                draft.signerTitle !== undefined ? draft.signerTitle : seller.signerTitle;
+              const effectiveSignerName =
+                draft.signerName !== undefined ? draft.signerName : seller.signerName;
+              return effectiveShowStamp ? (
+                <div className="flex min-h-24 w-full items-center justify-center py-2">
+                  {seller.stampDataUrl ? (
+                    <img
+                      src={seller.stampDataUrl}
+                      alt="Logo mộc công ty"
+                      referrerPolicy="no-referrer"
+                      style={{
+                        height: `${Math.round((96 * (seller.stampScale ?? 100)) / 100)}px`,
+                        width: 'auto',
+                        maxWidth: 'none',
+                        transform: `translate(${seller.stampOffsetX ?? 18}px, ${seller.stampOffsetY ?? 0}px)`,
+                      }}
+                      className="object-contain"
+                    />
+                  ) : (
+                    <div className="h-20" />
+                  )}
+                </div>
+              ) : (
+                <>
+                  <div
+                    style={{ height: `${Math.max(0, Math.min(96, effectiveSignerTopGap))}px` }}
                   />
-                ) : (
-                  <div className="h-20" />
-                )}
-              </div>
-            ) : (
-              <>
-                <div
-                  style={{ height: `${Math.max(0, Math.min(96, seller.signerTopGap ?? 48))}px` }}
-                />
-                {seller.signerTitle?.trim() && (
-                  <p className="font-semibold text-[#16232E]">{seller.signerTitle.trim()}</p>
-                )}
-                {seller.signerName?.trim() && (
-                  <p className="mt-0.5 font-semibold text-[#16232E]">
-                    {seller.signerName.trim()}
-                  </p>
-                )}
-              </>
-            )}
+                  {effectiveSignerTitle?.trim() && (
+                    <p className="font-semibold text-[#16232E]">{effectiveSignerTitle.trim()}</p>
+                  )}
+                  {effectiveSignerName?.trim() && (
+                    <p className="mt-0.5 font-semibold text-[#16232E]">
+                      {effectiveSignerName.trim()}
+                    </p>
+                  )}
+                </>
+              );
+            })()}
           </div>
         </div>
       </article>

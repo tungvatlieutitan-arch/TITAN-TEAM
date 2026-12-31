@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronUp,
   Loader2,
+  RefreshCw,
   RotateCcw,
   Search,
   Settings,
@@ -19,7 +20,12 @@ import {
   searchBusinessesByName,
   type BusinessSearchMatch,
 } from '../../services/taxLookup';
-import type { QuotationDefaults, QuotationDraft, SavedCustomer } from '../../types/business';
+import type {
+  QuotationDefaults,
+  QuotationDraft,
+  SavedCustomer,
+} from '../../types/business';
+
 import {
   buildQuotationCode,
   formatTodayVi,
@@ -27,8 +33,8 @@ import {
   isValidVietnameseTaxCode,
   normalizeTaxCodeInput,
 } from '../../utils/vietnameseMoney';
+import { ConfirmModal } from '../ConfirmModal';
 import type { SaveCustomerResult } from '../TaxLookupTab';
-import { parseCustomerContactAndPhone } from './quotationHelpers';
 
 interface QuotationCustomerSectionProps {
   customers: SavedCustomer[];
@@ -38,10 +44,20 @@ interface QuotationCustomerSectionProps {
   googleUserEmail: string | null;
   getNextQuoteSeq: (isoDate: string, customerName: string, customerTaxCode?: string) => number;
   onUpdateDraft: (updater: (prev: QuotationDraft) => QuotationDraft) => void;
+  onSelectCustomerForQuote: (customer: {
+    id?: string;
+    taxCode: string;
+    companyName: string;
+    address: string;
+    phone: string;
+    email: string;
+    companyCode?: string;
+  }) => void;
   onResetManualQuoteCode: () => void;
   onSaveQuotationDefaults: (next: QuotationDefaults, applyToCurrent: boolean) => void;
   onSaveCustomer: (
-    customer: Omit<SavedCustomer, 'id' | 'rowNumber'>
+    customer: Omit<SavedCustomer, 'id' | 'rowNumber'>,
+    options?: { overwriteRowNumber?: number }
   ) => Promise<SaveCustomerResult>;
 }
 
@@ -53,6 +69,7 @@ export function QuotationCustomerSection({
   googleUserEmail,
   getNextQuoteSeq,
   onUpdateDraft,
+  onSelectCustomerForQuote,
   onResetManualQuoteCode,
   onSaveQuotationDefaults,
   onSaveCustomer,
@@ -66,6 +83,8 @@ export function QuotationCustomerSection({
     text: string;
   } | null>(null);
   const [isSavingNewCustomer, setIsSavingNewCustomer] = useState(false);
+  const [isUpdatingCustomer, setIsUpdatingCustomer] = useState(false);
+  const [showUpdateCustomerConfirm, setShowUpdateCustomerConfirm] = useState(false);
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [settingsForm, setSettingsForm] = useState<QuotationDefaults>(quotationDefaults);
@@ -87,6 +106,7 @@ export function QuotationCustomerSection({
       origin: settingsForm.origin.trim(),
       paymentMethod: settingsForm.paymentMethod.trim(),
       paymentTerm: settingsForm.paymentTerm.trim(),
+      highlightNotes: settingsForm.highlightNotes ?? '',
       notes: settingsForm.notes,
     };
     onSaveQuotationDefaults(cleaned, applyDefaultsToCurrent);
@@ -104,32 +124,73 @@ export function QuotationCustomerSection({
     );
   }, [customers, customerQuery]);
 
-  const isExistingCustomer = useMemo(() => {
+  const existingCustomer = useMemo(() => {
     const mst = draft.customerTaxCode.trim();
-    if (!mst) return false;
-    return customers.some((c) => isSameTaxCode(c.taxCode, mst));
-  }, [customers, draft.customerTaxCode]);
+    if (mst) {
+      const byTax = customers.find((c) => isSameTaxCode(c.taxCode, mst));
+      if (byTax) return byTax;
+    }
+    if (draft.customerId) {
+      return customers.find((c) => c.id === draft.customerId) ?? null;
+    }
+    return null;
+  }, [customers, draft.customerTaxCode, draft.customerId]);
+
+  const isExistingCustomer = Boolean(existingCustomer);
+
+  const combinedDraftPhone = [draft.customerContact.trim(), draft.customerPhone.trim()]
+    .filter(Boolean)
+    .join(' - ');
+
+  const changedCustomerFields = useMemo(() => {
+    if (!existingCustomer) return [] as string[];
+    const changed: string[] = [];
+    if (draft.customerName.trim() !== (existingCustomer.companyName ?? '').trim()) {
+      changed.push('Tên công ty');
+    }
+    if (!isSameTaxCode(draft.customerTaxCode.trim(), existingCustomer.taxCode ?? '')) {
+      changed.push('MST');
+    }
+    if (draft.customerAddress.trim() !== (existingCustomer.address ?? '').trim()) {
+      changed.push('Địa chỉ');
+    }
+    if (combinedDraftPhone !== (existingCustomer.phone ?? '').trim()) {
+      changed.push('Liên hệ / SĐT');
+    }
+    if (draft.customerEmail.trim() !== (existingCustomer.email ?? '').trim()) {
+      changed.push('Email');
+    }
+    return changed;
+  }, [
+    existingCustomer,
+    draft.customerName,
+    draft.customerTaxCode,
+    draft.customerAddress,
+    draft.customerEmail,
+    combinedDraftPhone,
+  ]);
 
   const canSaveNewCustomer = Boolean(
     draft.customerTaxCode.trim() && draft.customerName.trim() && !isExistingCustomer
   );
 
+  const canUpdateExistingCustomer = Boolean(
+    existingCustomer &&
+      draft.customerTaxCode.trim() &&
+      draft.customerName.trim() &&
+      changedCustomerFields.length > 0
+  );
+
   function selectSavedCustomer(c: SavedCustomer) {
     onResetManualQuoteCode();
-    const { contact, phone } = parseCustomerContactAndPhone(c.phone);
-    onUpdateDraft((prev) => {
-      const seq = getNextQuoteSeq(prev.quoteDate, c.companyName, c.taxCode);
-      return {
-        ...prev,
-        quoteNumber: buildQuotationCode(c.companyName, prev.quoteDate, seq),
-        customerId: c.id,
-        customerName: c.companyName,
-        customerTaxCode: c.taxCode,
-        customerAddress: c.address,
-        customerContact: contact,
-        customerPhone: phone,
-        customerEmail: c.email,
-      };
+    onSelectCustomerForQuote({
+      id: c.id,
+      taxCode: c.taxCode,
+      companyName: c.companyName,
+      address: c.address,
+      phone: c.phone,
+      email: c.email,
+      ...(c.companyCode ? { companyCode: c.companyCode } : {}),
     });
     setCustomerQuery('');
     setOnlineMatches([]);
@@ -148,26 +209,16 @@ export function QuotationCustomerSection({
       res.ok && res.record && res.record.address ? res.record.address : (match.address ?? '');
 
     const matched = customers.find((c) => isSameTaxCode(c.taxCode, match.taxCode));
-    const parsedPhone = matched ? parseCustomerContactAndPhone(matched.phone) : null;
 
     onResetManualQuoteCode();
-    onUpdateDraft((prev) => {
-      const seq = getNextQuoteSeq(prev.quoteDate, companyName, match.taxCode);
-      return {
-        ...prev,
-        quoteNumber: buildQuotationCode(companyName, prev.quoteDate, seq),
-        customerId: matched?.id ?? null,
-        customerName: companyName,
-        customerTaxCode: match.taxCode,
-        customerAddress: address,
-        ...(parsedPhone
-          ? {
-              customerContact: parsedPhone.contact,
-              customerPhone: parsedPhone.phone,
-              customerEmail: matched?.email || prev.customerEmail,
-            }
-          : {}),
-      };
+    onSelectCustomerForQuote({
+      ...(matched ? { id: matched.id } : {}),
+      taxCode: match.taxCode,
+      companyName,
+      address,
+      phone: matched?.phone ?? '',
+      email: matched?.email ?? '',
+      ...(matched?.companyCode ? { companyCode: matched.companyCode } : {}),
     });
     setOnlineMatches([]);
     setCustomerQuery('');
@@ -200,29 +251,15 @@ export function QuotationCustomerSection({
       setIsSearchingOnline(false);
       if (res.ok && res.record) {
         const matched = customers.find((c) => isSameTaxCode(c.taxCode, res.record!.taxCode));
-        const parsedPhone = matched ? parseCustomerContactAndPhone(matched.phone) : null;
         onResetManualQuoteCode();
-        onUpdateDraft((prev) => {
-          const seq = getNextQuoteSeq(
-            prev.quoteDate,
-            res.record!.companyName,
-            res.record!.taxCode
-          );
-          return {
-            ...prev,
-            quoteNumber: buildQuotationCode(res.record!.companyName, prev.quoteDate, seq),
-            customerId: matched?.id ?? null,
-            customerName: res.record!.companyName,
-            customerTaxCode: res.record!.taxCode,
-            customerAddress: res.record!.address,
-            ...(parsedPhone
-              ? {
-                  customerContact: parsedPhone.contact,
-                  customerPhone: parsedPhone.phone,
-                  customerEmail: matched?.email || prev.customerEmail,
-                }
-              : {}),
-          };
+        onSelectCustomerForQuote({
+          ...(matched ? { id: matched.id } : {}),
+          taxCode: res.record.taxCode,
+          companyName: res.record.companyName,
+          address: res.record.address,
+          phone: matched?.phone ?? '',
+          email: matched?.email ?? '',
+          ...(matched?.companyCode ? { companyCode: matched.companyCode } : {}),
         });
         setCustomerQuery('');
         setDropdownOpen(false);
@@ -301,6 +338,42 @@ export function QuotationCustomerSection({
     }
   }
 
+  async function handleConfirmUpdateExistingCustomer() {
+    if (!existingCustomer) return;
+    setIsUpdatingCustomer(true);
+    setLookupFeedback(null);
+    const result = await onSaveCustomer(
+      {
+        dateAdded: existingCustomer.dateAdded || formatTodayVi(),
+        addedBy: existingCustomer.addedBy || googleUserEmail || DEFAULT_USER_EMAIL,
+        taxCode: draft.customerTaxCode.trim(),
+        companyName: draft.customerName.trim(),
+        address: draft.customerAddress.trim(),
+        phone: combinedDraftPhone,
+        email: draft.customerEmail.trim(),
+        status: existingCustomer.status || 'NNT đang hoạt động',
+        ...(existingCustomer.companyCode ? { companyCode: existingCustomer.companyCode } : {}),
+      },
+      { overwriteRowNumber: existingCustomer.rowNumber }
+    );
+    setIsUpdatingCustomer(false);
+    setShowUpdateCustomerConfirm(false);
+
+    if (result.status === 'updated_sheet') {
+      setLookupFeedback({
+        kind: 'success',
+        text: `Đã cập nhật thông tin "${draft.customerName.trim()}" tại dòng #${result.rowNumber} trên Google Sheet (${result.sheetTitle}).`,
+      });
+    } else if (result.status === 'local_only') {
+      setLookupFeedback({
+        kind: 'info',
+        text: `Đã cập nhật tạm "${draft.customerName.trim()}" trên trình duyệt (đăng nhập Google & liên kết Sheet Khách hàng để đồng bộ).`,
+      });
+    } else if (result.status === 'error') {
+      setLookupFeedback({ kind: 'error', text: result.message });
+    }
+  }
+
   return (
     <section className="border-b border-[#DCE6EA] pb-6" aria-labelledby="quotation-customer-heading">
       <div className="flex flex-wrap items-start justify-between gap-2">
@@ -349,6 +422,30 @@ export function QuotationCustomerSection({
                 <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
               )}
               <span>Lưu KH mới</span>
+            </button>
+          )}
+          {!isCollapsed && existingCustomer && (
+            <button
+              type="button"
+              disabled={!canUpdateExistingCustomer || isUpdatingCustomer}
+              title={
+                canUpdateExistingCustomer
+                  ? `Cập nhật thay đổi (${changedCustomerFields.join(', ')}) vào dòng #${existingCustomer.rowNumber}`
+                  : 'Chưa có thay đổi nào so với thông tin khách hàng đã lưu'
+              }
+              onClick={() => setShowUpdateCustomerConfirm(true)}
+              className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:cursor-not-allowed ${
+                canUpdateExistingCustomer
+                  ? 'border-[#0F8C7D] bg-[#EBF7F5] text-[#0C7568] hover:bg-[#DCF1ED]'
+                  : 'border-[#DCE6EA] bg-[#F6FAFB] text-[#8496A4]'
+              }`}
+            >
+              {isUpdatingCustomer ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>Cập nhật thông tin KH</span>
             </button>
           )}
           <button
@@ -517,7 +614,14 @@ export function QuotationCustomerSection({
                 return {
                   ...prev,
                   customerName: nextName,
-                  quoteNumber: buildQuotationCode(nextName, prev.quoteDate, seq),
+                  quoteNumber: buildQuotationCode(
+                    nextName,
+                    prev.quoteDate,
+                    seq,
+                    prev.customerTaxCode,
+                    prev.customerPhone,
+                    existingCustomer?.companyCode ?? ''
+                  ),
                 };
               });
             }}
@@ -534,9 +638,28 @@ export function QuotationCustomerSection({
             type="text"
             placeholder="Mã số thuế"
             value={draft.customerTaxCode}
-            onChange={(e) =>
-              onUpdateDraft((prev) => ({ ...prev, customerTaxCode: e.target.value }))
-            }
+            onChange={(e) => {
+              const nextTaxCode = e.target.value;
+              onUpdateDraft((prev) => {
+                const missingTailInCode = !/_\d+-\d{6}-\d+$/.test(prev.quoteNumber.trim());
+                if (isManualQuoteCode && !missingTailInCode) {
+                  return { ...prev, customerTaxCode: nextTaxCode };
+                }
+                const seq = getNextQuoteSeq(prev.quoteDate, prev.customerName, nextTaxCode);
+                return {
+                  ...prev,
+                  customerTaxCode: nextTaxCode,
+                  quoteNumber: buildQuotationCode(
+                    prev.customerName,
+                    prev.quoteDate,
+                    seq,
+                    nextTaxCode,
+                    prev.customerPhone,
+                    existingCustomer?.companyCode ?? ''
+                  ),
+                };
+              });
+            }}
             className="mt-1 h-10 w-full rounded-md border border-[#DCE6EA] bg-white px-3 font-mono text-sm text-[#16232E] tabular-nums focus:border-[#0F8C7D] focus:outline-none"
           />
         </div>
@@ -636,9 +759,28 @@ export function QuotationCustomerSection({
             type="text"
             placeholder="Số điện thoại liên hệ"
             value={draft.customerPhone}
-            onChange={(e) =>
-              onUpdateDraft((prev) => ({ ...prev, customerPhone: e.target.value }))
-            }
+            onChange={(e) => {
+              const nextPhone = e.target.value;
+              onUpdateDraft((prev) => {
+                const missingTailInCode = !/_\d+-\d{6}-\d+$/.test(prev.quoteNumber.trim());
+                if (isManualQuoteCode && !missingTailInCode) {
+                  return { ...prev, customerPhone: nextPhone };
+                }
+                const seq = getNextQuoteSeq(prev.quoteDate, prev.customerName, prev.customerTaxCode);
+                return {
+                  ...prev,
+                  customerPhone: nextPhone,
+                  quoteNumber: buildQuotationCode(
+                    prev.customerName,
+                    prev.quoteDate,
+                    seq,
+                    prev.customerTaxCode,
+                    nextPhone,
+                    existingCustomer?.companyCode ?? ''
+                  ),
+                };
+              });
+            }}
             className="mt-1 h-10 w-full rounded-md border border-[#DCE6EA] bg-white px-3 text-sm text-[#16232E] focus:border-[#0F8C7D] focus:outline-none"
           />
         </div>
@@ -848,7 +990,7 @@ export function QuotationCustomerSection({
                   />
                 </div>
 
-                <div className="sm:col-span-2">
+                <div className="sm:col-span-2 space-y-2">
                   <label
                     htmlFor="default-notes"
                     className="block text-xs font-medium text-[#556877]"
@@ -856,13 +998,24 @@ export function QuotationCustomerSection({
                     Ghi chú &amp; điều khoản thanh toán
                   </label>
                   <textarea
+                    id="default-highlight-notes"
+                    aria-label="Ghi chú mặc định tô đỏ trong bản PDF"
+                    rows={2}
+                    placeholder="Phần ghi chú trong bảng này sẽ được tô đỏ trong bản PDF"
+                    value={settingsForm.highlightNotes ?? ''}
+                    onChange={(e) =>
+                      setSettingsForm((prev) => ({ ...prev, highlightNotes: e.target.value }))
+                    }
+                    className="w-full rounded-md border border-[#E8B4AE] bg-white px-3 py-2 text-sm text-[#DC2626] placeholder:text-[#C93B2B]/70 focus:border-[#C93B2B] focus:outline-none"
+                  />
+                  <textarea
                     id="default-notes"
                     rows={4}
                     value={settingsForm.notes}
                     onChange={(e) =>
                       setSettingsForm((prev) => ({ ...prev, notes: e.target.value }))
                     }
-                    className="mt-1 w-full rounded-md border border-[#DCE6EA] bg-white px-3 py-2 text-sm text-[#16232E] focus:border-[#0F8C7D] focus:outline-none"
+                    className="w-full rounded-md border border-[#DCE6EA] bg-white px-3 py-2 text-sm text-[#16232E] focus:border-[#0F8C7D] focus:outline-none"
                   />
                 </div>
               </div>
@@ -881,6 +1034,7 @@ export function QuotationCustomerSection({
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#DCE6EA] bg-[#F6FAFB] px-5 py-3">
               <button
                 type="button"
+                title="Khôi phục về dữ liệu gốc mặc định"
                 onClick={() => setSettingsForm({ ...DEFAULT_QUOTATION_DEFAULTS })}
                 className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#DCE6EA] bg-white px-3 text-xs font-medium text-[#556877] transition-colors hover:bg-[#EFF5F7] hover:text-[#16232E]"
               >
@@ -907,6 +1061,21 @@ export function QuotationCustomerSection({
           </form>
         </div>
       )}
+      <ConfirmModal
+        open={Boolean(showUpdateCustomerConfirm && existingCustomer)}
+        title="Cập nhật thông tin khách hàng"
+        description={
+          existingCustomer
+            ? `Xác nhận cập nhật dòng #${existingCustomer.rowNumber} (${existingCustomer.companyName})? Các mục thay đổi: ${changedCustomerFields.join(', ') || 'Không có'}.`
+            : ''
+        }
+        confirmLabel={
+          existingCustomer ? `Cập nhật dòng #${existingCustomer.rowNumber}` : 'Cập nhật'
+        }
+        busy={isUpdatingCustomer}
+        onConfirm={() => void handleConfirmUpdateExistingCustomer()}
+        onCancel={() => setShowUpdateCustomerConfirm(false)}
+      />
     </section>
   );
 }

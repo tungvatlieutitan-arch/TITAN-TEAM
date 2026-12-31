@@ -161,7 +161,35 @@ export function BusinessResultForm({
           />
         </div>
 
-        <div className="sm:col-span-1 lg:col-span-2">
+        <div className="sm:col-span-1 lg:col-span-1">
+          <label htmlFor="res-company-code" className="block text-xs font-medium text-[#556877]">
+            Mã số Doanh nghiệp <span className="text-[#C93B2B]">*</span>
+          </label>
+          <input
+            id="res-company-code"
+            type="text"
+            placeholder="VD: TITAN, HOAPHAT..."
+            value={record.companyCode ?? ''}
+            onChange={(e) => onUpdateField('companyCode', e.target.value)}
+            className="mt-1.5 h-10 w-full rounded-md border border-[#DCE6EA] bg-white px-3 font-mono text-sm font-semibold text-[#16232E] focus:border-[#0F8C7D] focus:outline-none"
+          />
+        </div>
+
+        <div className="sm:col-span-1 lg:col-span-1">
+          <label htmlFor="res-customer-folder" className="block text-xs font-medium text-[#556877]">
+            Thư mục Khách hàng (Cột K)
+          </label>
+          <input
+            id="res-customer-folder"
+            type="text"
+            placeholder="VD: Cty Hoa Phat"
+            value={record.customerFolder ?? ''}
+            onChange={(e) => onUpdateField('customerFolder', e.target.value)}
+            className="mt-1.5 h-10 w-full rounded-md border border-[#DCE6EA] bg-white px-3 text-sm text-[#16232E] focus:border-[#0F8C7D] focus:outline-none"
+          />
+        </div>
+
+        <div className="sm:col-span-1 lg:col-span-1">
           <label htmlFor="res-phone" className="block text-xs font-medium text-[#556877]">
             Số điện thoại công ty
           </label>
@@ -175,7 +203,7 @@ export function BusinessResultForm({
           />
         </div>
 
-        <div className="sm:col-span-1 lg:col-span-2">
+        <div className="sm:col-span-1 lg:col-span-1">
           <label htmlFor="res-email" className="block text-xs font-medium text-[#556877]">
             Email công ty
           </label>
@@ -204,7 +232,7 @@ export function BusinessResultForm({
           className="inline-flex h-10 items-center gap-2 rounded-lg border border-[#DCE6EA] bg-white px-4 text-sm font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] whitespace-nowrap shrink-0"
         >
           <Copy className="h-4 w-4 text-[#556877]" aria-hidden="true" />
-          <span>Sao chép dòng</span>
+          <span>Sao chép thông tin Công ty</span>
         </button>
 
         <button

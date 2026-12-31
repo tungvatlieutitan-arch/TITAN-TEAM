@@ -6,7 +6,7 @@ import {
   normalizeGradeKey,
   normalizeShapeKey,
 } from '../../utils/materialCatalog';
-import { evaluatePriceFormula } from '../../utils/priceFormula';
+import { evaluatePriceFormula, parseVietnameseNumberLiteral } from '../../utils/priceFormula';
 import { round2 } from '../../utils/vietnameseMoney';
 
 export const CUSTOM_OPTION_VALUE = '__OTHER__';
@@ -55,6 +55,47 @@ export function parseCustomerContactAndPhone(raw?: string): { contact: string; p
   };
 }
 
+const IMAGE_MAX_DIM = 420;
+const IMAGE_WEBP_QUALITY = 0.86;
+
+function encodeCanvasToWebpOrFallback(
+  canvas: HTMLCanvasElement,
+  originalDataUrl?: string
+): string {
+  const webpDataUrl = canvas.toDataURL('image/webp', IMAGE_WEBP_QUALITY);
+  const pngDataUrl = canvas.toDataURL('image/png');
+  let best =
+    webpDataUrl.startsWith('data:image/webp') && webpDataUrl.length < pngDataUrl.length
+      ? webpDataUrl
+      : pngDataUrl;
+  if (originalDataUrl && originalDataUrl.length < best.length) {
+    best = originalDataUrl;
+  }
+  return best;
+}
+
+function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise<HTMLImageElement>((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error('Định dạng ảnh không hợp lệ.'));
+    image.src = src;
+  });
+}
+
+function renderImageToCanvas(img: HTMLImageElement, maxDim = IMAGE_MAX_DIM): HTMLCanvasElement | null {
+  const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+  const width = Math.max(1, Math.round(img.width * scale));
+  const height = Math.max(1, Math.round(img.height * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.drawImage(img, 0, 0, width, height);
+  return canvas;
+}
+
 export async function resizeImageToDataUrl(file: File): Promise<string> {
   const dataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
@@ -63,25 +104,32 @@ export async function resizeImageToDataUrl(file: File): Promise<string> {
     reader.readAsDataURL(file);
   });
 
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const image = new Image();
-    image.onload = () => resolve(image);
-    image.onerror = () => reject(new Error('Định dạng ảnh không hợp lệ.'));
-    image.src = dataUrl;
-  });
+  const img = await loadImageElement(dataUrl);
+  const canvas = renderImageToCanvas(img, IMAGE_MAX_DIM);
+  if (!canvas) return dataUrl;
+  return encodeCanvasToWebpOrFallback(canvas);
+}
 
-  const maxDim = 420;
-  const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-  const width = Math.max(1, Math.round(img.width * scale));
-  const height = Math.max(1, Math.round(img.height * scale));
-
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return dataUrl;
-  ctx.drawImage(img, 0, 0, width, height);
-  return canvas.toDataURL('image/png', 0.9);
+export async function convertImageDataUrlToWebp(dataUrl: string): Promise<string> {
+  const trimmed = dataUrl.trim();
+  if (
+    !trimmed.startsWith('data:image/') ||
+    trimmed.startsWith('data:image/webp') ||
+    trimmed.startsWith('data:image/svg+xml')
+  ) {
+    return dataUrl;
+  }
+  try {
+    const img = await loadImageElement(trimmed);
+    const canvas = renderImageToCanvas(img, IMAGE_MAX_DIM);
+    if (!canvas) return dataUrl;
+    const encoded = encodeCanvasToWebpOrFallback(canvas, trimmed);
+    return encoded.startsWith('data:image/webp') && encoded.length < trimmed.length
+      ? encoded
+      : dataUrl;
+  } catch {
+    return dataUrl;
+  }
 }
 
 export function formatViDateFromIso(iso: string): string {
@@ -124,17 +172,100 @@ export function computeLineAmounts(item: QuotationItem, fallbackVatRate: 0 | 8 |
   };
 }
 
+export interface VatRateSummary {
+  rate: 0 | 8 | 10;
+  hasItems: boolean;
+  hasExcluded: boolean;
+  hasIncluded: boolean;
+  vatAmount: number;
+}
+
+export interface DocumentTotals {
+  subtotal: number;
+  grandTotal: number;
+  vatRows: VatRateSummary[];
+}
+
+/**
+ * Computes consistent document totals where:
+ * - subtotal = sum of each item's Thành tiền (`baseAmount = qty * unitPrice`)
+ * - vatRows = active VAT rates (0%, 8%, 10%) present in `items` with exact VAT sums
+ * - grandTotal = subtotal + sum(vatAmount) (matching sum of `lineTotal`)
+ */
+export function computeDocumentTotals(
+  items: QuotationItem[],
+  fallbackVatRate: 0 | 8 | 10
+): DocumentTotals {
+  const buckets = new Map<0 | 8 | 10, VatRateSummary>([
+    [0, { rate: 0, hasItems: false, hasExcluded: false, hasIncluded: false, vatAmount: 0 }],
+    [8, { rate: 8, hasItems: false, hasExcluded: false, hasIncluded: false, vatAmount: 0 }],
+    [10, { rate: 10, hasItems: false, hasExcluded: false, hasIncluded: false, vatAmount: 0 }],
+  ]);
+
+  let subtotal = 0;
+  let grandTotal = 0;
+
+  for (const item of items) {
+    const { baseAmount, vatRate, vatIncluded, lineTotal } = computeLineAmounts(
+      item,
+      fallbackVatRate
+    );
+    subtotal = round2(subtotal + baseAmount);
+    grandTotal = round2(grandTotal + lineTotal);
+
+    const bucket = buckets.get(vatRate);
+    if (bucket) {
+      bucket.hasItems = true;
+      if (vatIncluded) {
+        bucket.hasIncluded = true;
+      } else {
+        bucket.hasExcluded = true;
+        bucket.vatAmount = round2(bucket.vatAmount + round2(lineTotal - baseAmount));
+      }
+    }
+  }
+
+  const vatRows = ([0, 8, 10] as const)
+    .map((rate) => buckets.get(rate)!)
+    .filter((row) => row.hasItems);
+
+  return { subtotal, grandTotal, vatRows };
+}
+
 export function parseOptionalDecimal(raw?: string): number | null {
-  const trimmed = (raw ?? '').trim().replace(/\s+/g, '');
-  if (!trimmed) return null;
-  const normalized = trimmed.replace(',', '.');
-  const num = Number.parseFloat(normalized);
+  const num = parseVietnameseNumberLiteral(raw ?? '');
   return Number.isFinite(num) ? Math.max(0, num) : null;
 }
 
 export function formatAutoWeightInput(weightKg: number | null): string {
   if (weightKg === null || !Number.isFinite(weightKg) || weightKg <= 0) return '';
-  return String(Math.round(weightKg * 1000) / 1000);
+  const rounded = Math.round(weightKg * 1000) / 1000;
+  const [intPart = '0', decPart] = String(rounded).split('.');
+  const formattedInt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  return decPart ? `${formattedInt},${decPart}` : formattedInt;
+}
+
+function evaluateWeightInput(raw?: string): {
+  value: number | null;
+  isFormula: boolean;
+  error: string | null;
+} {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return { value: null, isFormula: false, error: null };
+  const evaluated = evaluatePriceFormula(trimmed, 3);
+  if (evaluated.isFormula) {
+    return {
+      value: evaluated.value !== null ? Math.max(0, Math.round(evaluated.value * 1000) / 1000) : null,
+      isFormula: true,
+      error: evaluated.error,
+    };
+  }
+  const parsed = parseOptionalDecimal(trimmed);
+  return {
+    value: parsed !== null ? Math.round(parsed * 1000) / 1000 : null,
+    isFormula: false,
+    error: null,
+  };
 }
 
 export function getEffectiveSupplierWeight(item: QuotationItem): {
@@ -143,6 +274,7 @@ export function getEffectiveSupplierWeight(item: QuotationItem): {
   isManual: boolean;
   displayValue: string;
   numericWeight: number;
+  formulaEval: { value: number | null; isFormula: boolean; error: string | null };
 } {
   const dimensionFields = getDimensionFieldsForShape(item.materialShape);
   const autoWeightKg =
@@ -151,26 +283,29 @@ export function getEffectiveSupplierWeight(item: QuotationItem): {
       : null;
   const autoWeightStr = formatAutoWeightInput(autoWeightKg);
   const isManual = Boolean(item.supplierWeightManual);
+  const fallbackAuto = autoWeightKg !== null ? Math.round(autoWeightKg * 1000) / 1000 : 1;
 
   if (isManual) {
-    const parsed = parseOptionalDecimal(item.supplierWeight);
+    const formulaEval = evaluateWeightInput(item.supplierWeight);
     return {
       autoWeightKg,
       autoWeightStr,
       isManual: true,
       displayValue: item.supplierWeight ?? '',
-      numericWeight: parsed !== null ? parsed : (autoWeightKg ?? 1),
+      numericWeight: formulaEval.value !== null ? formulaEval.value : fallbackAuto,
+      formulaEval,
     };
   }
 
-  const parsedLegacy = parseOptionalDecimal(item.supplierWeight);
-  if (parsedLegacy !== null) {
+  const legacyEval = evaluateWeightInput(item.supplierWeight);
+  if (legacyEval.value !== null) {
     return {
       autoWeightKg,
       autoWeightStr,
       isManual: false,
       displayValue: item.supplierWeight ?? '',
-      numericWeight: parsedLegacy,
+      numericWeight: legacyEval.value,
+      formulaEval: legacyEval,
     };
   }
 
@@ -179,7 +314,8 @@ export function getEffectiveSupplierWeight(item: QuotationItem): {
     autoWeightStr,
     isManual: false,
     displayValue: autoWeightStr,
-    numericWeight: autoWeightKg !== null ? Math.round(autoWeightKg * 1000) / 1000 : 1,
+    numericWeight: fallbackAuto,
+    formulaEval: { value: null, isFormula: false, error: null },
   };
 }
 
@@ -197,7 +333,7 @@ export function computeSupplierAmounts(item: QuotationItem, fallbackVatRate: 0 |
 
   const vatRate = item.supplierVatRate ?? fallbackVatRate ?? 10;
   const vatIncluded = Boolean(item.supplierVatIncluded);
-  const mode: 'pcs' | 'kg' = item.supplierPriceMode === 'kg' ? 'kg' : 'pcs';
+  const mode: 'pcs' | 'kg' = item.supplierPriceMode === 'pcs' ? 'pcs' : 'kg';
 
   // Tax is strictly per 1 unit price (NOT total order tax)
   const unitVatAmount = hasPrice && !vatIncluded ? round2((unitPrice * vatRate) / 100) : 0;
