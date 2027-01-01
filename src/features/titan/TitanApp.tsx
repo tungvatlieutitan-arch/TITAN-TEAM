@@ -894,6 +894,8 @@ export default function App() {
     fitPdfToPages,
     targetPdfPages,
     quotationDefaults,
+    bbgnDefaults,
+    hdnDefaults,
   });
 
   useEffect(() => {
@@ -913,6 +915,8 @@ export default function App() {
       fitPdfToPages,
       targetPdfPages,
       quotationDefaults,
+      bbgnDefaults,
+      hdnDefaults,
     };
   }, [
     seller,
@@ -930,6 +934,8 @@ export default function App() {
     fitPdfToPages,
     targetPdfPages,
     quotationDefaults,
+    bbgnDefaults,
+    hdnDefaults,
   ]);
 
   useEffect(() => {
@@ -1313,6 +1319,8 @@ export default function App() {
               targetPages: snap.targetPdfPages,
             },
             quotationDefaults: snap.quotationDefaults,
+            bbgnDefaults: snap.bbgnDefaults,
+            hdnDefaults: snap.hdnDefaults,
           },
           systemConfigLastSyncedAt ? { expectedUpdatedAt: systemConfigLastSyncedAt } : undefined
         );
@@ -1402,6 +1410,25 @@ export default function App() {
             };
             setQuotationDefaults(nextDefaults);
             saveQuotationDefaults(nextDefaults);
+          }
+          if (cfg.bbgnDefaults) {
+            const nextBbgnDefaults: BbgnDefaults = {
+              ...DEFAULT_BBGN_DEFAULTS,
+              ...cfg.bbgnDefaults,
+            };
+            setBbgnDefaults(nextBbgnDefaults);
+            saveBbgnDefaults(nextBbgnDefaults);
+          }
+          if (cfg.hdnDefaults) {
+            const nextHdnDefaults: HdnDefaults = {
+              ...DEFAULT_HDN_DEFAULTS,
+              ...cfg.hdnDefaults,
+              serial: cfg.hdnDefaults.serial?.trim() || DEFAULT_HDN_DEFAULTS.serial,
+              paymentMethod:
+                cfg.hdnDefaults.paymentMethod?.trim() || DEFAULT_HDN_DEFAULTS.paymentMethod,
+            };
+            setHdnDefaults(nextHdnDefaults);
+            saveHdnDefaults(nextHdnDefaults);
           }
           if (cfg.sheetLinks) {
             const links = cfg.sheetLinks;
@@ -2841,6 +2868,8 @@ export default function App() {
     fitPdfToPages,
     targetPdfPages,
     quotationDefaults,
+    bbgnDefaults,
+    hdnDefaults,
     pushSystemConfigToSheet,
   ]);
 

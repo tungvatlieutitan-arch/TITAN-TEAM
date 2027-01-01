@@ -3,7 +3,9 @@ import type {
   ArchivedBbgn,
   ArchivedHdn,
   ArchivedQuotation,
+  BbgnDefaults,
   BbgnDraft,
+  HdnDefaults,
   HdnDraft,
   HdnPointerMeta,
   QuotationDefaults,
@@ -2681,7 +2683,45 @@ function parseCatalogJson(raw: string | undefined): CustomCatalogSnapshot {
         }
       }
     }
-    return { grades, gradeDensities, shapes, shapeDims, units };
+    const parseStringMap = (
+      value: unknown,
+      trimValue: boolean
+    ): Record<string, string> | undefined => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (!k || typeof v !== 'string') continue;
+        const normalizedVal = trimValue ? v.trim() : v;
+        if (normalizedVal.length > 0) {
+          out[k] = normalizedVal;
+        }
+      }
+      return out;
+    };
+    const gradeDisplayNames = parseStringMap(obj['gradeDisplayNames'], true);
+    const shapeDisplayNames = parseStringMap(obj['shapeDisplayNames'], true);
+    const shapeDefaultUnits = parseStringMap(obj['shapeDefaultUnits'], true);
+    const dimDisplayNames = parseStringMap(obj['dimDisplayNames'], false);
+    const deletedGrades = Array.isArray(obj['deletedGrades'])
+      ? (obj['deletedGrades'] as unknown[]).filter((x): x is string => typeof x === 'string')
+      : undefined;
+    const deletedShapes = Array.isArray(obj['deletedShapes'])
+      ? (obj['deletedShapes'] as unknown[]).filter((x): x is string => typeof x === 'string')
+      : undefined;
+
+    return {
+      grades,
+      gradeDensities,
+      shapes,
+      shapeDims,
+      units,
+      ...(gradeDisplayNames ? { gradeDisplayNames } : {}),
+      ...(shapeDisplayNames ? { shapeDisplayNames } : {}),
+      ...(shapeDefaultUnits ? { shapeDefaultUnits } : {}),
+      ...(dimDisplayNames ? { dimDisplayNames } : {}),
+      ...(deletedGrades ? { deletedGrades } : {}),
+      ...(deletedShapes ? { deletedShapes } : {}),
+    };
   } catch {
     return empty;
   }
@@ -4916,6 +4956,8 @@ export interface SystemConfigSnapshot {
   sheetLinks?: Partial<SystemSheetLinks>;
   pdfPrefs?: SystemPdfPrefs;
   quotationDefaults?: Partial<QuotationDefaults>;
+  bbgnDefaults?: Partial<BbgnDefaults>;
+  hdnDefaults?: Partial<HdnDefaults>;
 }
 
 function splitValueChunks(value: string): string[] {
@@ -5064,8 +5106,53 @@ export async function fetchSystemConfigFromSheet(
     }
   }
 
+  const bbgnDefaultsObj = parseJsonObject(kv.get('bbgn_defaults_v1'));
+  let bbgnDefaults: Partial<BbgnDefaults> | undefined;
+  if (bbgnDefaultsObj) {
+    bbgnDefaults = {};
+    const bKeys: Array<keyof BbgnDefaults> = [
+      'documentTitle',
+      'khoHcm',
+      'khoHn',
+      'cpn',
+      'chanhXe',
+    ];
+    for (const k of bKeys) {
+      const val = bbgnDefaultsObj[k];
+      if (typeof val === 'string') {
+        bbgnDefaults[k] = val;
+      }
+    }
+  }
+
+  const hdnDefaultsObj = parseJsonObject(kv.get('hdn_defaults_v1'));
+  let hdnDefaults: Partial<HdnDefaults> | undefined;
+  if (hdnDefaultsObj) {
+    hdnDefaults = {};
+    if (typeof hdnDefaultsObj['serial'] === 'string') {
+      hdnDefaults.serial = hdnDefaultsObj['serial'].trim();
+    }
+    if (typeof hdnDefaultsObj['paymentMethod'] === 'string') {
+      hdnDefaults.paymentMethod = hdnDefaultsObj['paymentMethod'].trim();
+    }
+    if (typeof hdnDefaultsObj['showSignatureBox'] === 'boolean') {
+      hdnDefaults.showSignatureBox = hdnDefaultsObj['showSignatureBox'];
+    }
+    const rawMinRows = hdnDefaultsObj['minRows'];
+    if (typeof rawMinRows === 'number' && Number.isFinite(rawMinRows)) {
+      hdnDefaults.minRows = Math.max(1, Math.min(30, Math.round(rawMinRows)));
+    }
+  }
+
   const hasAnyData = Boolean(
-    seller || catalog || dailySeq || sheetLinks || pdfPrefs || quotationDefaults
+    seller ||
+      catalog ||
+      dailySeq ||
+      sheetLinks ||
+      pdfPrefs ||
+      quotationDefaults ||
+      bbgnDefaults ||
+      hdnDefaults
   );
   if (!hasAnyData) {
     return { metadata, hasConfigTab: true, config: null };
@@ -5083,6 +5170,8 @@ export async function fetchSystemConfigFromSheet(
       ...(sheetLinks ? { sheetLinks } : {}),
       ...(pdfPrefs ? { pdfPrefs } : {}),
       ...(quotationDefaults ? { quotationDefaults } : {}),
+      ...(bbgnDefaults ? { bbgnDefaults } : {}),
+      ...(hdnDefaults ? { hdnDefaults } : {}),
     },
   };
 }
@@ -5109,6 +5198,8 @@ export async function saveSystemConfigToSheet(
     sheetLinks: SystemSheetLinks;
     pdfPrefs: SystemPdfPrefs;
     quotationDefaults: QuotationDefaults;
+    bbgnDefaults: BbgnDefaults;
+    hdnDefaults: HdnDefaults;
   },
   options?: {
     expectedUpdatedAt?: string;
@@ -5237,6 +5328,16 @@ export async function saveSystemConfigToSheet(
       key: 'quotation_defaults_v1',
       description: 'Thiết lập mặc định file Báo giá (tiêu đề, giao hàng, xuất xứ, thanh toán, ghi chú)',
       value: JSON.stringify(payload.quotationDefaults),
+    },
+    {
+      key: 'bbgn_defaults_v1',
+      description: 'Thiết lập mặc định file BBGN (tiêu đề, kho HCM/HN, CPN, chành xe)',
+      value: JSON.stringify(payload.bbgnDefaults),
+    },
+    {
+      key: 'hdn_defaults_v1',
+      description: 'Thiết lập mặc định file HĐN (ký hiệu, hình thức thanh toán, ô chữ ký, số dòng tối thiểu)',
+      value: JSON.stringify(payload.hdnDefaults),
     },
     {
       key: 'updated_at',
