@@ -692,7 +692,7 @@ export function TaxLookupTab({
       text:
         !needsAuth && sheetUrl
           ? 'Đã đồng bộ lại dữ liệu mới nhất từ Google Sheet.'
-          : 'Đã làm mới danh sách khách hàng.',
+          : 'Đã đồng bộ danh sách khách hàng.',
     });
   }
 

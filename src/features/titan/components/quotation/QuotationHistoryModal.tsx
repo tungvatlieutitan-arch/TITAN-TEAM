@@ -16,6 +16,7 @@ import {
   RefreshCw,
   Save,
   Search,
+  Trash2,
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -42,6 +43,7 @@ import type {
 import { getDefaultDensityForGrade, parseDecimalInput } from '../../utils/materialCatalog';
 import { formatIsoToday, formatVnd, isSameTaxCode } from '../../utils/vietnameseMoney';
 import { BbgnQuoteBatchesModal } from '../bbgn/BbgnQuoteBatchesModal';
+import { ConfirmModal } from '../ConfirmModal';
 import { GoogleSignInButton } from '../GoogleSignInButton';
 import { HistoryHdnPreviewModal } from '../hdn/HistoryHdnPreviewModal';
 import { HistoryQuotePreviewModal } from './HistoryQuotePreviewModal';
@@ -129,6 +131,7 @@ interface QuotationHistoryModalProps {
     sourceQuoteKey: string
   ) => Promise<void> | void;
   onDeleteSavedHdn?: (id: string) => Promise<void> | void;
+  onDeleteArchivedQuote?: (archived: ArchivedQuotation) => Promise<void> | void;
 }
 
 type MergedEntry =
@@ -242,6 +245,7 @@ export function QuotationHistoryModal({
   savedHdns = [],
   onOpenLinkedHdn,
   onDeleteSavedHdn,
+  onDeleteArchivedQuote,
 }: QuotationHistoryModalProps) {
   const [activeTab, setActiveTab] = useState<QuoteStorageModalTab>(initialTab);
   const [saveLinkInput, setSaveLinkInput] = useState(quotationSheetUrl);
@@ -273,6 +277,8 @@ export function QuotationHistoryModal({
   } | null>(null);
   const [loadingEntryKey, setLoadingEntryKey] = useState<string | null>(null);
   const [loadEntryError, setLoadEntryError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ArchivedQuotation | null>(null);
+  const [isDeletingQuote, setIsDeletingQuote] = useState(false);
 
   const savedBbgnsByQuote = useMemo(() => {
     const byArchivedId = new Map<string, ArchivedBbgn[]>();
@@ -1447,6 +1453,21 @@ export function QuotationHistoryModal({
                                   </button>
                                 );
                               })()}
+                              {entry.kind === 'archived' && onDeleteArchivedQuote && (
+                                <button
+                                  type="button"
+                                  disabled={isEntryLoading || isDeletingQuote}
+                                  title="Xóa báo giá này"
+                                  aria-label={`Xóa báo giá ${entry.quoteNumber || ''}`.trim()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setDeleteTarget(entry.archived);
+                                  }}
+                                  className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-[#E8B4AE] bg-white text-[#C93B2B] transition-colors hover:bg-[#FDF2F0] disabled:cursor-wait disabled:opacity-60"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                </button>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -1595,6 +1616,32 @@ export function QuotationHistoryModal({
           }}
         />
       )}
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        variant="danger"
+        title="Xóa báo giá đã lưu"
+        description={
+          deleteTarget
+            ? `Bạn có chắc chắn muốn xóa báo giá "${deleteTarget.quoteNumber || 'Không rõ số BG'}" của "${deleteTarget.customerName || 'Khách hàng'}"? Thao tác này sẽ xóa dòng báo giá khỏi danh sách đã lưu và trên Google Sheet (nếu đang kết nối) và không thể hoàn tác.`
+            : ''
+        }
+        confirmLabel={isDeletingQuote ? 'Đang xóa…' : 'Xóa báo giá'}
+        busy={isDeletingQuote}
+        onCancel={() => {
+          if (isDeletingQuote) return;
+          setDeleteTarget(null);
+        }}
+        onConfirm={() => {
+          if (!deleteTarget || !onDeleteArchivedQuote || isDeletingQuote) return;
+          const target = deleteTarget;
+          setIsDeletingQuote(true);
+          void Promise.resolve(onDeleteArchivedQuote(target)).finally(() => {
+            setIsDeletingQuote(false);
+            setDeleteTarget(null);
+          });
+        }}
+      />
     </div>
   );
 }

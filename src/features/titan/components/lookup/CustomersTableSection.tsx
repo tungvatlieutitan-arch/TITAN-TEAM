@@ -91,7 +91,7 @@ export function CustomersTableSection({
               }`}
               aria-hidden="true"
             />
-            <span>Làm mới</span>
+            <span>Đồng bộ</span>
           </button>
 
           {sheetUrl ? (

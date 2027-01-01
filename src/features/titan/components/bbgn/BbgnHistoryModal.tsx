@@ -765,7 +765,7 @@ export function BbgnHistoryModal({
                   className={`h-3.5 w-3.5 text-[#0F8C7D] ${isSyncingQuotes ? 'animate-spin' : ''}`}
                   aria-hidden="true"
                 />
-                <span>Làm mới</span>
+                <span>Đồng bộ</span>
               </button>
             )}
           </div>

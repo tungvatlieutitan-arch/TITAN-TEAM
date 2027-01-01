@@ -67,7 +67,9 @@ import {
   fetchAllQuoteDraftsFromStoreSheet,
   fetchArchivedHdnsFromSheet,
   fetchArchivedQuoteDraftFromSheet,
+  fetchArchivedQuoteDraftsBatchFromSheet,
   fetchArchivedQuoteIndexFromSheet,
+  type HydratedStoreQuoteDraft,
   fetchCustomersFromSheet,
   fetchQuotationHistoryFromSheet,
   fetchSystemConfigFromSheet,
@@ -627,8 +629,6 @@ export default function App() {
   const [needsAuth, setNeedsAuth] = useState<boolean>(true);
   const [isLoggingIn, setIsLoggingIn] = useState<boolean>(false);
   const [authResolved, setAuthResolved] = useState<boolean>(false);
-  const returnTabAfterLoginRef = useRef<ActiveTab | null>(null);
-  const [returnTabLabel, setReturnTabLabel] = useState<string | null>(null);
   const [exportRootPathLabel, setExportRootPathLabel] = useState<string>(() =>
     loadExportRootPathLabel()
   );
@@ -1107,30 +1107,34 @@ export default function App() {
       const num = quoteDraft.quoteNumber.trim();
       const date = (quoteDraft.quoteDate || '').trim();
       if (!num) return null;
+      const rawLabel = num.replace(/^BG_/i, '');
       return {
         lockKey: `bg|${date}||${num.toLocaleUpperCase('vi')}`,
         tabKind: 'quotation',
-        docLabel: num,
+        docLabel: `BG_${rawLabel}`,
       };
     }
     if (activeTab === 'bbgn') {
       const num = bbgnDraft.bbgnNumber.trim();
       const date = (bbgnDraft.bbgnDate || '').trim();
       if (!num) return null;
+      const rawLabel = num.replace(/^BBGN_/i, '');
       return {
         lockKey: `bbgn|${date}||${num.toLocaleUpperCase('vi')}`,
         tabKind: 'bbgn',
-        docLabel: num,
+        docLabel: `BBGN_${rawLabel}`,
       };
     }
     if (activeTab === 'hdn') {
       const num = hdnDraft.invoiceNumber.trim();
       const serial = (hdnDraft.serial || '').trim();
       if (!num) return null;
+      const combined = serial ? `${serial}-${num}` : num;
+      const rawLabel = combined.replace(/^H[ĐD]N_/i, '');
       return {
         lockKey: `hdn|${serial.toLocaleUpperCase('vi')}||${num.toLocaleUpperCase('vi')}`,
         tabKind: 'hdn',
-        docLabel: serial ? `${serial} - ${num}` : num,
+        docLabel: `HĐN_${rawLabel}`,
       };
     }
     return null;
@@ -1613,13 +1617,221 @@ export default function App() {
     });
   };
 
-  const MAX_CACHED_LOOKUP_DRAFTS = 25;
+  const MAX_FULL_SYNC_RECORDS = 100;
+  const MAX_CACHED_LOOKUP_DRAFTS = 100;
   const primaryDraftLruRef = useRef<string[]>([]);
   const lookupDraftLruRef = useRef<string[]>([]);
+  const hydrateSeqRef = useRef<number>(0);
   const syncedPrimaryQuotationKeyRef = useRef<string>('');
   const syncedQuotationLookupKeyRef = useRef<string>('');
   const syncedHistoryStoreKeyRef = useRef<string>('');
   const syncedHistoryLookupKeyRef = useRef<string>('');
+
+  const stripQuoteToIndexOnly = (q: ArchivedQuotation): ArchivedQuotation => {
+    if (!q.draft && !q.bbgnDraft && !(q.bbgnDrafts && q.bbgnDrafts.length > 0) && !q.hdnDraft) {
+      return q;
+    }
+    const {
+      draft: _removed,
+      bbgnDraft: _removedBbgn,
+      bbgnDrafts: _removedBbgns,
+      hdnDraft: _removedHdn,
+      ...indexOnly
+    } = q;
+    return { ...indexOnly, itemCount: q.hasBbgn ? q.itemCount : 0 };
+  };
+
+  const isQuoteFullyHydrated = (q: ArchivedQuotation): boolean => {
+    if (q.recordType === 'bbgn') return Boolean(q.bbgnDraft);
+    if (q.recordType === 'hdn') return Boolean(q.hdnDraft);
+    if (!q.draft) return false;
+    const hasExpectedBatches =
+      !q.hasBbgn ||
+      Boolean(q.bbgnDrafts && q.bbgnDrafts.length > 0) ||
+      Boolean(q.bbgnDraft && (q.bbgnCount ?? 1) <= 1);
+    const isPointerOnlyHdn = Boolean(q.hdnPrimaryRowId || q.hdnPointer);
+    const hasExpectedHdn = !q.hasHdn || Boolean(q.hdnDraft) || isPointerOnlyHdn;
+    return hasExpectedBatches && hasExpectedHdn;
+  };
+
+  const applyHydratedDraftToRecord = (
+    base: ArchivedQuotation,
+    loaded: HydratedStoreQuoteDraft
+  ): ArchivedQuotation => {
+    const isStandaloneBbgn = Boolean(loaded.isStandaloneBbgn || base.recordType === 'bbgn');
+    const isStandaloneHdn = Boolean(loaded.isStandaloneHdn || base.recordType === 'hdn');
+    const resolvedBatches =
+      loaded.bbgnDrafts && loaded.bbgnDrafts.length > 0
+        ? loaded.bbgnDrafts
+        : loaded.bbgnDraft
+          ? [loaded.bbgnDraft]
+          : [];
+    return {
+      ...base,
+      rowNumber: loaded.rowNumber,
+      itemCount:
+        isStandaloneBbgn && loaded.bbgnDraft
+          ? loaded.bbgnDraft.items.length
+          : isStandaloneHdn && loaded.hdnDraft
+            ? loaded.hdnDraft.items.length
+            : loaded.draft.items.length,
+      draft: loaded.draft,
+      ...(loaded.bbgnDraft ? { bbgnDraft: loaded.bbgnDraft, hasBbgn: true } : {}),
+      ...(resolvedBatches.length > 0
+        ? { bbgnDrafts: resolvedBatches, bbgnCount: resolvedBatches.length }
+        : {}),
+      ...(loaded.bbgnCompleted !== undefined ? { bbgnCompleted: loaded.bbgnCompleted } : {}),
+      ...(loaded.hdnDraft ? { hdnDraft: loaded.hdnDraft, hasHdn: true } : {}),
+      ...(loaded.hdnPointer
+        ? {
+            hdnPointer: loaded.hdnPointer,
+            hdnPrimaryRowId: loaded.hdnPointer.primaryRowId,
+            hasHdn: true,
+          }
+        : {}),
+      ...(isStandaloneBbgn
+        ? { recordType: 'bbgn' as const }
+        : isStandaloneHdn
+          ? { recordType: 'hdn' as const }
+          : {}),
+    };
+  };
+
+  const hydrateTopRecentAcrossStores = useCallback(
+    async (
+      primaryList: ArchivedQuotation[],
+      lookupList: ArchivedQuotation[],
+      token: string
+    ): Promise<void> => {
+      const mySeq = ++hydrateSeqRef.current;
+
+      type CombinedRef = { isLookup: boolean; record: ArchivedQuotation };
+      const seenIds = new Set<string>();
+      const seenNums = new Set<string>();
+      const combined: CombinedRef[] = [];
+
+      for (const q of primaryList) {
+        seenIds.add(q.id);
+        const qn = q.quoteNumber.trim().toUpperCase();
+        if (qn) seenNums.add(qn);
+        combined.push({ isLookup: false, record: q });
+      }
+      for (const q of lookupList) {
+        const qn = q.quoteNumber.trim().toUpperCase();
+        if (seenIds.has(q.id) || (qn && seenNums.has(qn))) continue;
+        seenIds.add(q.id);
+        if (qn) seenNums.add(qn);
+        combined.push({ isLookup: true, record: q });
+      }
+
+      combined.sort((a, b) => {
+        const cmpDate = (b.record.quoteDate || '').localeCompare(a.record.quoteDate || '');
+        if (cmpDate !== 0) return cmpDate;
+        const cmpUpd = (b.record.updatedAt || '').localeCompare(a.record.updatedAt || '');
+        if (cmpUpd !== 0) return cmpUpd;
+        return (b.record.rowNumber ?? 0) - (a.record.rowNumber ?? 0);
+      });
+
+      const topEntries = combined.slice(0, MAX_FULL_SYNC_RECORDS);
+      const keepPrimaryIds = new Set<string>();
+      const keepLookupIds = new Set<string>();
+      const groups = new Map<
+        string,
+        {
+          url: string;
+          tab: string;
+          isLookup: boolean;
+          targets: Array<{ id: string; rowNumber?: number }>;
+        }
+      >();
+
+      for (const entry of topEntries) {
+        if (entry.isLookup) keepLookupIds.add(entry.record.id);
+        else keepPrimaryIds.add(entry.record.id);
+
+        if (isQuoteFullyHydrated(entry.record)) continue;
+        if (!entry.record.rowNumber || entry.record.rowNumber < 2) continue;
+
+        const url = (
+          entry.record.sourceSheetUrl ||
+          (entry.isLookup ? historyLookupSheetUrl : historyStoreSheetUrl)
+        ).trim();
+        const tab = (
+          entry.record.sourceStoreTab ||
+          (entry.isLookup ? historyLookupTab || historyStoreTab : historyStoreTab)
+        ).trim();
+        if (!url) continue;
+
+        const groupKey = `${entry.isLookup ? 'L' : 'P'}::${url}::${tab}`;
+        let group = groups.get(groupKey);
+        if (!group) {
+          group = { url, tab, isLookup: entry.isLookup, targets: [] };
+          groups.set(groupKey, group);
+        }
+        group.targets.push({ id: entry.record.id, rowNumber: entry.record.rowNumber });
+      }
+
+      const hydratedPrimaryMap = new Map<string, HydratedStoreQuoteDraft>();
+      const hydratedLookupMap = new Map<string, HydratedStoreQuoteDraft>();
+
+      for (const group of groups.values()) {
+        try {
+          const batchRes = await fetchArchivedQuoteDraftsBatchFromSheet(
+            group.url,
+            token,
+            group.targets,
+            group.tab
+          );
+          const dest = group.isLookup ? hydratedLookupMap : hydratedPrimaryMap;
+          for (const [id, data] of batchRes.entries()) {
+            dest.set(id, data);
+          }
+        } catch (err) {
+          if (err instanceof SheetsAuthError) {
+            clearCachedAccessToken();
+            setAccessToken(null);
+            setNeedsAuth(true);
+            return;
+          }
+          // Non-fatal: keep index entries if background hydration fails for a group
+        }
+      }
+
+      if (hydrateSeqRef.current !== mySeq) return;
+
+      const latestPrimary = archivedQuotesRef.current.length > 0 ? archivedQuotesRef.current : primaryList;
+      const latestLookup = historyLookupQuotesRef.current.length > 0 ? historyLookupQuotesRef.current : lookupList;
+
+      const nextPrimary = latestPrimary.map((q) => {
+        if (!keepPrimaryIds.has(q.id)) return stripQuoteToIndexOnly(q);
+        const loaded = hydratedPrimaryMap.get(q.id);
+        return loaded ? applyHydratedDraftToRecord(q, loaded) : q;
+      });
+      const nextLookup = latestLookup.map((q) => {
+        if (!keepLookupIds.has(q.id)) return stripQuoteToIndexOnly(q);
+        const loaded = hydratedLookupMap.get(q.id);
+        return loaded ? applyHydratedDraftToRecord(q, loaded) : q;
+      });
+
+      primaryDraftLruRef.current = [...keepPrimaryIds];
+      lookupDraftLruRef.current = [...keepLookupIds];
+
+      archivedQuotesRef.current = nextPrimary;
+      setArchivedQuotes(nextPrimary);
+      if (!saveArchivedQuotesToStorage(nextPrimary, MAX_FULL_SYNC_RECORDS)) {
+        setQuotationHistoryStatus({
+          kind: 'warning',
+          text: 'Bộ nhớ trình duyệt (localStorage) đã đầy nên không thể lưu bản đệm các đơn gần nhất trên máy. Dữ liệu trên Google Sheet vẫn an toàn.',
+        });
+      }
+
+      if (latestLookup.length > 0) {
+        historyLookupQuotesRef.current = nextLookup;
+        setHistoryLookupQuotes(nextLookup);
+      }
+    },
+    [historyLookupSheetUrl, historyLookupTab, historyStoreSheetUrl, historyStoreTab]
+  );
 
   const applyDraftLru = useCallback(
     (
@@ -1630,7 +1842,7 @@ export default function App() {
     ): ArchivedQuotation[] => {
       const hydratedById = new Map<string, ArchivedQuotation>();
       for (const q of quotes) {
-        if (q.draft || q.bbgnDraft || (q.bbgnDrafts && q.bbgnDrafts.length > 0)) {
+        if (q.draft || q.bbgnDraft || (q.bbgnDrafts && q.bbgnDrafts.length > 0) || q.hdnDraft) {
           hydratedById.set(q.id, q);
         }
       }
@@ -1669,73 +1881,9 @@ export default function App() {
       lruRef.current = nextLru;
 
       if (evictedIds.size === 0) return quotes;
-      return quotes.map((q) => {
-        if (
-          evictedIds.has(q.id) &&
-          (q.draft || q.bbgnDraft || (q.bbgnDrafts && q.bbgnDrafts.length > 0))
-        ) {
-          const {
-            draft: _removed,
-            bbgnDraft: _removedBbgn,
-            bbgnDrafts: _removedBbgns,
-            ...indexOnly
-          } = q;
-          return { ...indexOnly, itemCount: q.hasBbgn ? q.itemCount : 0 };
-        }
-        return q;
-      });
+      return quotes.map((q) => (evictedIds.has(q.id) ? stripQuoteToIndexOnly(q) : q));
     },
     []
-  );
-
-  const syncHistoryStoreFromSheet = useCallback(
-    async (urlOverride?: string, tokenOverride?: string, tabOverride?: string): Promise<boolean> => {
-      const targetUrl = urlOverride ?? historyStoreSheetUrl;
-      const targetToken = tokenOverride ?? accessToken;
-      const targetTab = (tabOverride ?? historyStoreTab).trim() || '_TitanQuoteStore';
-      if (!targetUrl || !targetToken) return false;
-
-      setIsSyncingHistoryStore(true);
-      setHistoryStoreError(null);
-      try {
-        // Lightweight sync: fetch only columns A–C (id, updatedAt, compactIndex)
-        const res = await fetchArchivedQuoteIndexFromSheet(targetUrl, targetToken, targetTab);
-        const merged = mergeIndexWithCachedDrafts(res.quotes, archivedQuotesRef.current);
-        const capped = applyDraftLru(
-          merged,
-          primaryDraftLruRef,
-          null,
-          MAX_CACHED_ARCHIVED_QUOTES_WITH_SHEET
-        );
-        archivedQuotesRef.current = capped;
-        setHistoryStoreMeta(res.metadata);
-        setUnifiedDataSheetMeta(res.metadata);
-        setArchivedQuotes(capped);
-        if (!saveArchivedQuotesToStorage(capped, MAX_CACHED_ARCHIVED_QUOTES_WITH_SHEET)) {
-          setQuotationHistoryStatus({
-            kind: 'warning',
-            text: 'Bộ nhớ trình duyệt (localStorage) đã đầy nên không thể lưu bản đệm các đơn gần nhất trên máy. Dữ liệu trên Google Sheet vẫn an toàn.',
-          });
-        }
-        return true;
-      } catch (err) {
-        if (err instanceof SheetsAuthError) {
-          clearCachedAccessToken();
-          setAccessToken(null);
-          setNeedsAuth(true);
-        }
-        setHistoryStoreMeta(null);
-        setHistoryStoreError(
-          err instanceof Error
-            ? err.message
-            : 'Không tải được dữ liệu từ Google Sheet Lưu và Tra cứu Đơn hàng.'
-        );
-        return false;
-      } finally {
-        setIsSyncingHistoryStore(false);
-      }
-    },
-    [accessToken, applyDraftLru, historyStoreSheetUrl, historyStoreTab]
   );
 
   const syncHistoryLookupFromSheet = useCallback(
@@ -1758,23 +1906,18 @@ export default function App() {
       setIsSyncingHistoryLookup(true);
       setHistoryLookupError(null);
       try {
-        // Read-only lightweight fetch (columns A–C only) for searching old orders
+        // Lightweight index fetch (columns A–C), then hydrate top 100 newest combined
         const res = await fetchArchivedQuoteIndexFromSheet(
           targetUrl,
           targetToken,
           targetTab || '_TitanQuoteStore'
         );
         const merged = mergeIndexWithCachedDrafts(res.quotes, historyLookupQuotesRef.current);
-        const capped = applyDraftLru(
-          merged,
-          lookupDraftLruRef,
-          null,
-          MAX_CACHED_LOOKUP_DRAFTS
-        );
         syncedHistoryLookupKeyRef.current = `${targetToken}::${targetUrl}::${targetTab}`;
-        historyLookupQuotesRef.current = capped;
+        historyLookupQuotesRef.current = merged;
         setHistoryLookupMeta(res.metadata);
-        setHistoryLookupQuotes(capped);
+        setHistoryLookupQuotes(merged);
+        void hydrateTopRecentAcrossStores(archivedQuotesRef.current, merged, targetToken);
         return true;
       } catch (err) {
         if (err instanceof SheetsAuthError) {
@@ -1793,7 +1936,79 @@ export default function App() {
         setIsSyncingHistoryLookup(false);
       }
     },
-    [accessToken, applyDraftLru, historyLookupSheetUrl, historyLookupTab, historyStoreSheetUrl, historyStoreTab]
+    [
+      accessToken,
+      hydrateTopRecentAcrossStores,
+      historyLookupSheetUrl,
+      historyLookupTab,
+      historyStoreSheetUrl,
+      historyStoreTab,
+    ]
+  );
+
+  const syncHistoryStoreFromSheet = useCallback(
+    async (urlOverride?: string, tokenOverride?: string, tabOverride?: string): Promise<boolean> => {
+      const targetUrl = urlOverride ?? historyStoreSheetUrl;
+      const targetToken = tokenOverride ?? accessToken;
+      const targetTab = (tabOverride ?? historyStoreTab).trim() || '_TitanQuoteStore';
+      if (!targetUrl || !targetToken) return false;
+
+      setIsSyncingHistoryStore(true);
+      setHistoryStoreError(null);
+      try {
+        // Lightweight index fetch (columns A–C), then hydrate top 100 newest combined across main + secondary
+        const res = await fetchArchivedQuoteIndexFromSheet(targetUrl, targetToken, targetTab);
+        const merged = mergeIndexWithCachedDrafts(res.quotes, archivedQuotesRef.current);
+        archivedQuotesRef.current = merged;
+        setHistoryStoreMeta(res.metadata);
+        setUnifiedDataSheetMeta(res.metadata);
+        setArchivedQuotes(merged);
+
+        const hasDistinctSecondary = Boolean(
+          historyLookupSheetUrl.trim() &&
+            !(
+              historyLookupSheetUrl.trim() === targetUrl.trim() &&
+              (!historyLookupTab.trim() ||
+                historyLookupTab.trim().normalize('NFC').toLocaleLowerCase('vi') ===
+                  targetTab.normalize('NFC').toLocaleLowerCase('vi'))
+            )
+        );
+        if (
+          merged.length < MAX_FULL_SYNC_RECORDS &&
+          hasDistinctSecondary &&
+          historyLookupQuotesRef.current.length === 0
+        ) {
+          void syncHistoryLookupFromSheet(historyLookupSheetUrl, targetToken, historyLookupTab);
+        } else {
+          void hydrateTopRecentAcrossStores(merged, historyLookupQuotesRef.current, targetToken);
+        }
+        return true;
+      } catch (err) {
+        if (err instanceof SheetsAuthError) {
+          clearCachedAccessToken();
+          setAccessToken(null);
+          setNeedsAuth(true);
+        }
+        setHistoryStoreMeta(null);
+        setHistoryStoreError(
+          err instanceof Error
+            ? err.message
+            : 'Không tải được dữ liệu từ Google Sheet Lưu và Tra cứu Đơn hàng.'
+        );
+        return false;
+      } finally {
+        setIsSyncingHistoryStore(false);
+      }
+    },
+    [
+      accessToken,
+      historyLookupSheetUrl,
+      historyLookupTab,
+      historyStoreSheetUrl,
+      historyStoreTab,
+      hydrateTopRecentAcrossStores,
+      syncHistoryLookupFromSheet,
+    ]
   );
 
   const syncUnifiedDataMetadata = useCallback(
@@ -2292,17 +2507,13 @@ export default function App() {
   const bbgnStoreSummaryText = useMemo(() => {
     const parts: string[] = [];
     if (historyStoreSheetUrl.trim()) {
-      parts.push(
-        `Link chính: ${historyStoreMeta?.spreadsheetTitle || 'đã kết nối'} (đệm ${MAX_CACHED_ARCHIVED_QUOTES_WITH_SHEET} đơn)`
-      );
+      parts.push(`Link chính: ${historyStoreMeta?.spreadsheetTitle || 'đã kết nối'}`);
     }
     if (historyLookupSheetUrl.trim()) {
-      parts.push(
-        `Link phụ: ${historyLookupMeta?.spreadsheetTitle || 'đã kết nối'} (đệm ${MAX_CACHED_LOOKUP_DRAFTS} đơn)`
-      );
+      parts.push(`Link phụ: ${historyLookupMeta?.spreadsheetTitle || 'đã kết nối'}`);
     }
     if (parts.length > 0) {
-      return `Đang dùng chung ${parts.join(' · ')}.`;
+      return `Đang dùng chung ${parts.join(' · ')} (tự tải đầy đủ ${MAX_FULL_SYNC_RECORDS} bản mới nhất gộp cả link chính & phụ).`;
     }
     return `Lưu tạm trên trình duyệt (tối đa ${MAX_LOCAL_ARCHIVED_QUOTES} đơn). Đăng nhập Google & gắn link ở tab BÁO GIÁ để lưu BBGN vào _TitanQuoteStore.`;
   }, [historyStoreSheetUrl, historyStoreMeta, historyLookupSheetUrl, historyLookupMeta]);
@@ -2330,32 +2541,6 @@ export default function App() {
     );
     return () => unsubscribe();
   }, []);
-
-  useEffect(() => {
-    if (!authResolved) return;
-    const labelMap: Record<ActiveTab, string> = {
-      lookup: 'TRA CỨU MST',
-      quotation: 'BÁO GIÁ',
-      bbgn: 'BBGN',
-      hdn: 'HĐN',
-      dntt: 'GIẤY ĐNTT',
-      settings: 'CÀI ĐẶT',
-    };
-    if (needsAuth) {
-      if (activeTab !== 'settings') {
-        returnTabAfterLoginRef.current = activeTab;
-        setReturnTabLabel(labelMap[activeTab]);
-        setActiveTab('settings');
-      }
-    } else if (returnTabAfterLoginRef.current) {
-      const targetTab = returnTabAfterLoginRef.current;
-      returnTabAfterLoginRef.current = null;
-      setReturnTabLabel(null);
-      if (activeTab === 'settings' && targetTab !== 'settings') {
-        setActiveTab(targetTab);
-      }
-    }
-  }, [authResolved, needsAuth, activeTab]);
 
   useEffect(() => {
     if (accessToken && sheetUrl) {
@@ -2547,23 +2732,10 @@ export default function App() {
   }
 
   async function handleGoogleLogout(): Promise<void> {
-    if (activeTab !== 'settings') {
-      const labelMap: Record<ActiveTab, string> = {
-        lookup: 'TRA CỨU MST',
-        quotation: 'BÁO GIÁ',
-        bbgn: 'BBGN',
-        hdn: 'HĐN',
-        dntt: 'GIẤY ĐNTT',
-        settings: 'CÀI ĐẶT',
-      };
-      returnTabAfterLoginRef.current = activeTab;
-      setReturnTabLabel(labelMap[activeTab]);
-    }
     await logoutGoogle();
     setGoogleUser(null);
     setAccessToken(null);
     setNeedsAuth(true);
-    setActiveTab('settings');
     setTokenExpiryNotice(null);
     setDismissedExpiryKind(null);
 
@@ -5013,6 +5185,65 @@ export default function App() {
         setIsSavingBbgn(false);
       }
     }
+  }
+
+  async function handleDeleteArchivedQuote(archived: ArchivedQuotation): Promise<void> {
+    const isLookup =
+      archived.id.startsWith('lookup-') &&
+      !archivedQuotesRef.current.some((q) => q.id === archived.id);
+    const sheetId = isLookup ? archived.id.slice('lookup-'.length) : archived.id;
+    const targetUrl = (
+      archived.sourceSheetUrl ||
+      (isLookup ? historyLookupSheetUrl : historyStoreSheetUrl)
+    ).trim();
+    const storeTabToUse = (
+      archived.sourceStoreTab ||
+      (isLookup ? historyLookupTab || historyStoreTab : historyStoreTab)
+    ).trim();
+
+    if (accessToken && targetUrl) {
+      try {
+        await deleteStoreRowFromSheet({
+          spreadsheetUrlOrId: targetUrl,
+          accessToken,
+          targetId: sheetId,
+          ...(archived.rowNumber !== undefined ? { rowNumber: archived.rowNumber } : {}),
+          ...(storeTabToUse ? { storeSheetTitle: storeTabToUse } : {}),
+        });
+      } catch (err) {
+        if (err instanceof SheetsAuthError) {
+          clearCachedAccessToken();
+          setAccessToken(null);
+          setNeedsAuth(true);
+        }
+        setQuotationHistoryStatus({
+          kind: 'error',
+          text: `Không thể xóa báo giá "${archived.quoteNumber || ''}" trên Google Sheet: ${
+            err instanceof Error ? err.message : 'lỗi kết nối'
+          }.`,
+        });
+        return;
+      }
+    }
+
+    if (isLookup) {
+      const nextLookup = historyLookupQuotesRef.current.filter((q) => q.id !== sheetId);
+      historyLookupQuotesRef.current = nextLookup;
+      setHistoryLookupQuotes(nextLookup);
+    } else {
+      const nextPrimary = archivedQuotesRef.current.filter((q) => q.id !== archived.id);
+      archivedQuotesRef.current = nextPrimary;
+      setArchivedQuotes(nextPrimary);
+      saveArchivedQuotesToStorage(nextPrimary, MAX_FULL_SYNC_RECORDS);
+    }
+
+    setQuotationHistoryStatus({
+      kind: 'success',
+      text:
+        accessToken && targetUrl
+          ? `Đã xóa báo giá "${archived.quoteNumber || ''}" khỏi Google Sheet (${storeTabToUse || '_TitanQuoteStore'}).`
+          : `Đã xóa báo giá "${archived.quoteNumber || ''}" khỏi danh sách đã lưu trên trình duyệt.`,
+    });
   }
 
   async function handleDeleteBbgnBatch(record: ArchivedBbgn) {
@@ -8263,7 +8494,7 @@ export default function App() {
         </div>
       )}
 
-      {tokenExpiryNotice && (
+      {tokenExpiryNotice ? (
         <div
           role="alert"
           className={`no-print border-b px-4 py-2.5 text-xs sm:px-7 ${
@@ -8287,7 +8518,30 @@ export default function App() {
             </button>
           </div>
         </div>
-      )}
+      ) : authResolved && needsAuth ? (
+        <div
+          role="alert"
+          className="no-print border-b border-[#F2C7C1] bg-[#FDF2F0] px-4 py-2.5 text-xs text-[#C93B2B] sm:px-7"
+        >
+          <div className="mx-auto flex max-w-screen-2xl flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-medium">
+              <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>
+                Phiên đăng nhập Google đã hết hạn hoặc bạn chưa đăng nhập. Dữ liệu trên Google Sheet
+                vẫn an toàn — vui lòng đăng nhập lại để tiếp tục đồng bộ và lưu dữ liệu.
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={isLoggingIn}
+              onClick={() => void handleGoogleLogin(googleUser?.email ?? undefined)}
+              className="inline-flex h-7 items-center rounded-md bg-[#0F8C7D] px-3 text-xs font-semibold text-white hover:bg-[#0C7568] disabled:opacity-60 whitespace-nowrap"
+            >
+              {isLoggingIn ? 'Đang đăng nhập…' : 'Đăng nhập Google'}
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {activeLockConflicts.length > 0 && (
         <div
@@ -8300,8 +8554,15 @@ export default function App() {
               <span>
                 Cảnh báo mở trùng đơn:{' '}
                 {activeLockConflicts.map((c, idx) => {
-                  const kindLabel =
-                    c.tabKind === 'bbgn' ? 'BBGN' : c.tabKind === 'hdn' ? 'HĐN' : 'Báo giá';
+                  const prefix =
+                    c.tabKind === 'bbgn' ? 'BBGN_' : c.tabKind === 'hdn' ? 'HĐN_' : 'BG_';
+                  const rawDoc = (c.docLabel || '').trim();
+                  const displayDoc =
+                    rawDoc && /^(BG_|BBGN_|H[ĐD]N_)/i.test(rawDoc)
+                      ? rawDoc
+                      : rawDoc
+                        ? `${prefix}${rawDoc}`
+                        : prefix.slice(0, -1);
                   const timeStr = c.updatedAt
                     ? new Date(c.updatedAt).toLocaleTimeString('vi-VN', {
                         hour: '2-digit',
@@ -8313,7 +8574,7 @@ export default function App() {
                     <span key={`${c.deviceId}-${idx}`}>
                       {idx > 0 ? '; ' : ''}
                       <strong>{c.userEmail || 'Máy khác'}</strong> ({c.deviceLabel || c.deviceId})
-                      {' '}đang mở {kindLabel} <strong>{c.docLabel}</strong>
+                      {' '}đang mở <strong>{displayDoc}</strong>
                       {timeStr ? ` (cập nhật lúc ${timeStr})` : ''}
                     </span>
                   );
@@ -8446,7 +8707,7 @@ export default function App() {
               await clearExportDirectory();
               setExportRootHandle(null);
             }}
-            returningToTabLabel={returnTabLabel}
+            returningToTabLabel={null}
           />
         ) : activeTab === 'lookup' ? (
           <TaxLookupTab
@@ -8877,6 +9138,7 @@ export default function App() {
             savedHdns={mergedSavedHdns}
             onOpenLinkedHdn={handleOpenLinkedHdn}
             onDeleteSavedHdn={handleDeleteSavedHdn}
+            onDeleteArchivedQuote={handleDeleteArchivedQuote}
           />
         )}
       </main>

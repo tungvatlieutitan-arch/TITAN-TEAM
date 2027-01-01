@@ -703,7 +703,7 @@ export async function updateCustomerRowInSheet(params: {
     const normActual = actualRaw.replace(/[^0-9A-Za-z]/g, '').toUpperCase();
     if (normExpected && normActual && normActual !== normExpected) {
       throw new SheetConflictError(
-        `Dòng #${params.rowNumber} trên Google Sheet DSKH đã thay đổi (MST hiện tại là "${actualRaw}", khác với "${params.expectedTaxCode}"). Vui lòng bấm Làm mới danh sách khách hàng rồi cập nhật lại để tránh ghi đè nhầm khách.`
+        `Dòng #${params.rowNumber} trên Google Sheet DSKH đã thay đổi (MST hiện tại là "${actualRaw}", khác với "${params.expectedTaxCode}"). Vui lòng bấm Đồng bộ danh sách khách hàng rồi cập nhật lại để tránh ghi đè nhầm khách.`
       );
     }
   }
@@ -2775,7 +2775,7 @@ async function verifySheetRowBeforeOverwrite(
   const actualUpdatedAt = (row?.[1] ?? '').trim();
   if (actualId !== expectedId) {
     throw new Error(
-      'Thứ tự dòng trên Google Sheet vừa thay đổi do có thao tác lưu ở tab/máy khác. Vui lòng làm mới danh sách và bấm lưu lại để tránh ghi đè nhầm dòng.'
+      'Thứ tự dòng trên Google Sheet vừa thay đổi do có thao tác lưu ở tab/máy khác. Vui lòng đồng bộ danh sách và bấm lưu lại để tránh ghi đè nhầm dòng.'
     );
   }
   const isNewerOnSheet = Boolean(
@@ -3133,12 +3133,7 @@ export async function fetchArchivedQuoteIndexFromSheet(
   return { metadata, quotes };
 }
 
-export async function fetchArchivedQuoteDraftFromSheet(
-  spreadsheetUrlOrId: string,
-  accessToken: string,
-  target: { id: string; rowNumber?: number },
-  storeSheetTitle?: string
-): Promise<{
+export interface HydratedStoreQuoteDraft {
   draft: QuotationDraft;
   bbgnDraft?: BbgnDraft;
   bbgnDrafts?: BbgnDraft[];
@@ -3149,7 +3144,102 @@ export async function fetchArchivedQuoteDraftFromSheet(
   isStandaloneHdn?: boolean;
   rowNumber: number;
   updatedAt?: string;
-}> {
+}
+
+function buildArchivedDraftResult(
+  decoded: DecodedStorePayload,
+  rowNumber: number,
+  updatedAt?: string
+): HydratedStoreQuoteDraft {
+  if (decoded.isStandaloneBbgn && decoded.bbgnDraft) {
+    // Provide a lightweight stub QuotationDraft for type compatibility on standalone BBGN rows
+    const stubDraft: QuotationDraft = {
+      quoteNumber: decoded.bbgnDraft.bbgnNumber,
+      quoteDate: decoded.bbgnDraft.bbgnDate,
+      validDays: 0,
+      vatRate: decoded.bbgnDraft.vatRate,
+      notes: '',
+      customerId: decoded.bbgnDraft.customerId,
+      customerName: decoded.bbgnDraft.customerName,
+      customerTaxCode: decoded.bbgnDraft.customerTaxCode,
+      customerAddress: decoded.bbgnDraft.customerAddress,
+      customerContact: decoded.bbgnDraft.customerContact,
+      customerPhone: decoded.bbgnDraft.customerPhone,
+      customerEmail: decoded.bbgnDraft.customerEmail,
+      deliveryLocation: decoded.bbgnDraft.deliveryLocation,
+      origin: '',
+      paymentMethod: '',
+      paymentTerm: '',
+      items: decoded.bbgnDraft.items,
+    };
+    return {
+      draft: stubDraft,
+      bbgnDraft: decoded.bbgnDraft,
+      bbgnDrafts: decoded.bbgnDrafts,
+      ...(decoded.bbgnCompleted !== null ? { bbgnCompleted: decoded.bbgnCompleted } : {}),
+      ...(decoded.hdnDraft ? { hdnDraft: decoded.hdnDraft } : {}),
+      ...(decoded.hdnPointer ? { hdnPointer: decoded.hdnPointer } : {}),
+      isStandaloneBbgn: true,
+      isStandaloneHdn: false,
+      rowNumber,
+      ...(updatedAt ? { updatedAt } : {}),
+    };
+  }
+  if (decoded.isStandaloneHdn && decoded.hdnDraft) {
+    const stubDraft: QuotationDraft = {
+      quoteNumber: decoded.hdnDraft.invoiceNumber || decoded.hdnDraft.serial,
+      quoteDate: decoded.hdnDraft.invoiceDate,
+      validDays: 0,
+      vatRate: decoded.hdnDraft.vatRate,
+      notes: '',
+      customerId: decoded.hdnDraft.customerId,
+      customerName: decoded.hdnDraft.customerName,
+      customerTaxCode: decoded.hdnDraft.customerTaxCode,
+      customerAddress: decoded.hdnDraft.customerAddress,
+      customerContact: decoded.hdnDraft.buyerName,
+      customerPhone: decoded.hdnDraft.customerPhone ?? '',
+      customerEmail: decoded.hdnDraft.customerEmail ?? '',
+      deliveryLocation: '',
+      origin: '',
+      paymentMethod: decoded.hdnDraft.paymentMethod,
+      paymentTerm: '',
+      items: decoded.hdnDraft.items,
+    };
+    return {
+      draft: stubDraft,
+      hdnDraft: decoded.hdnDraft,
+      isStandaloneBbgn: false,
+      isStandaloneHdn: true,
+      rowNumber,
+      ...(updatedAt ? { updatedAt } : {}),
+    };
+  }
+  if (decoded.corrupted) {
+    throw new Error('Dữ liệu dòng này bị lỗi định dạng.');
+  }
+  if (!decoded.quoteDraft) {
+    throw new Error('Dữ liệu chi tiết báo giá trên Google Sheet bị lỗi hoặc trống.');
+  }
+  return {
+    draft: decoded.quoteDraft,
+    ...(decoded.bbgnDraft ? { bbgnDraft: decoded.bbgnDraft } : {}),
+    ...(decoded.bbgnDrafts.length > 0 ? { bbgnDrafts: decoded.bbgnDrafts } : {}),
+    ...(decoded.bbgnCompleted !== null ? { bbgnCompleted: decoded.bbgnCompleted } : {}),
+    ...(decoded.hdnDraft ? { hdnDraft: decoded.hdnDraft } : {}),
+    ...(decoded.hdnPointer ? { hdnPointer: decoded.hdnPointer } : {}),
+    isStandaloneBbgn: false,
+    isStandaloneHdn: false,
+    rowNumber,
+    ...(updatedAt ? { updatedAt } : {}),
+  };
+}
+
+export async function fetchArchivedQuoteDraftFromSheet(
+  spreadsheetUrlOrId: string,
+  accessToken: string,
+  target: { id: string; rowNumber?: number },
+  storeSheetTitle?: string
+): Promise<HydratedStoreQuoteDraft> {
   const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
   const effectiveStoreTitle = (storeSheetTitle || '').trim() || HISTORY_STORE_SHEET_TITLE;
   const normTarget = effectiveStoreTitle.normalize('NFC').toLocaleLowerCase('vi');
@@ -3165,105 +3255,6 @@ export async function fetchArchivedQuoteDraftFromSheet(
   }
   const maxColLetter = colIndexToLetter(Math.max(3, (storeTab.columnCount ?? 6) - 1));
 
-  const buildResult = (
-    decoded: DecodedStorePayload,
-    rowNumber: number,
-    updatedAt?: string
-  ): {
-    draft: QuotationDraft;
-    bbgnDraft?: BbgnDraft;
-    bbgnDrafts?: BbgnDraft[];
-    bbgnCompleted?: boolean;
-    hdnDraft?: HdnDraft;
-    hdnPointer?: HdnPointerMeta;
-    isStandaloneBbgn?: boolean;
-    isStandaloneHdn?: boolean;
-    rowNumber: number;
-    updatedAt?: string;
-  } => {
-    if (decoded.isStandaloneBbgn && decoded.bbgnDraft) {
-      // Provide a lightweight stub QuotationDraft for type compatibility on standalone BBGN rows
-      const stubDraft: QuotationDraft = {
-        quoteNumber: decoded.bbgnDraft.bbgnNumber,
-        quoteDate: decoded.bbgnDraft.bbgnDate,
-        validDays: 0,
-        vatRate: decoded.bbgnDraft.vatRate,
-        notes: '',
-        customerId: decoded.bbgnDraft.customerId,
-        customerName: decoded.bbgnDraft.customerName,
-        customerTaxCode: decoded.bbgnDraft.customerTaxCode,
-        customerAddress: decoded.bbgnDraft.customerAddress,
-        customerContact: decoded.bbgnDraft.customerContact,
-        customerPhone: decoded.bbgnDraft.customerPhone,
-        customerEmail: decoded.bbgnDraft.customerEmail,
-        deliveryLocation: decoded.bbgnDraft.deliveryLocation,
-        origin: '',
-        paymentMethod: '',
-        paymentTerm: '',
-        items: decoded.bbgnDraft.items,
-      };
-      return {
-        draft: stubDraft,
-        bbgnDraft: decoded.bbgnDraft,
-        bbgnDrafts: decoded.bbgnDrafts,
-        ...(decoded.bbgnCompleted !== null ? { bbgnCompleted: decoded.bbgnCompleted } : {}),
-        ...(decoded.hdnDraft ? { hdnDraft: decoded.hdnDraft } : {}),
-        ...(decoded.hdnPointer ? { hdnPointer: decoded.hdnPointer } : {}),
-        isStandaloneBbgn: true,
-        isStandaloneHdn: false,
-        rowNumber,
-        ...(updatedAt ? { updatedAt } : {}),
-      };
-    }
-    if (decoded.isStandaloneHdn && decoded.hdnDraft) {
-      const stubDraft: QuotationDraft = {
-        quoteNumber: decoded.hdnDraft.invoiceNumber || decoded.hdnDraft.serial,
-        quoteDate: decoded.hdnDraft.invoiceDate,
-        validDays: 0,
-        vatRate: decoded.hdnDraft.vatRate,
-        notes: '',
-        customerId: decoded.hdnDraft.customerId,
-        customerName: decoded.hdnDraft.customerName,
-        customerTaxCode: decoded.hdnDraft.customerTaxCode,
-        customerAddress: decoded.hdnDraft.customerAddress,
-        customerContact: decoded.hdnDraft.buyerName,
-        customerPhone: decoded.hdnDraft.customerPhone ?? '',
-        customerEmail: decoded.hdnDraft.customerEmail ?? '',
-        deliveryLocation: '',
-        origin: '',
-        paymentMethod: decoded.hdnDraft.paymentMethod,
-        paymentTerm: '',
-        items: decoded.hdnDraft.items,
-      };
-      return {
-        draft: stubDraft,
-        hdnDraft: decoded.hdnDraft,
-        isStandaloneBbgn: false,
-        isStandaloneHdn: true,
-        rowNumber,
-        ...(updatedAt ? { updatedAt } : {}),
-      };
-    }
-    if (decoded.corrupted) {
-      throw new Error('Dữ liệu dòng này bị lỗi định dạng.');
-    }
-    if (!decoded.quoteDraft) {
-      throw new Error('Dữ liệu chi tiết báo giá trên Google Sheet bị lỗi hoặc trống.');
-    }
-    return {
-      draft: decoded.quoteDraft,
-      ...(decoded.bbgnDraft ? { bbgnDraft: decoded.bbgnDraft } : {}),
-      ...(decoded.bbgnDrafts.length > 0 ? { bbgnDrafts: decoded.bbgnDrafts } : {}),
-      ...(decoded.bbgnCompleted !== null ? { bbgnCompleted: decoded.bbgnCompleted } : {}),
-      ...(decoded.hdnDraft ? { hdnDraft: decoded.hdnDraft } : {}),
-      ...(decoded.hdnPointer ? { hdnPointer: decoded.hdnPointer } : {}),
-      isStandaloneBbgn: false,
-      isStandaloneHdn: false,
-      rowNumber,
-      ...(updatedAt ? { updatedAt } : {}),
-    };
-  };
-
   // Fast path: read the single expected row directly and verify column A matches id
   if (target.rowNumber && target.rowNumber >= 2) {
     const rowRange = formatSheetRange(
@@ -3277,7 +3268,7 @@ export async function fetchArchivedQuoteDraftFromSheet(
     const row = rowRes.values?.[0];
     if (row && (row[0] ?? '').trim() === target.id) {
       const updatedAt = (row[1] ?? '').trim();
-      return buildResult(decodeStoreRowChunks(row.slice(3)), target.rowNumber, updatedAt);
+      return buildArchivedDraftResult(decodeStoreRowChunks(row.slice(3)), target.rowNumber, updatedAt);
     }
   }
 
@@ -3306,7 +3297,71 @@ export async function fetchArchivedQuoteDraftFromSheet(
   );
   const payloadRow = payloadRes.values?.[0] ?? [];
   const updatedAt = (payloadRow[0] ?? '').trim();
-  return buildResult(decodeStoreRowChunks(payloadRow.slice(2)), foundRow, updatedAt);
+  return buildArchivedDraftResult(decodeStoreRowChunks(payloadRow.slice(2)), foundRow, updatedAt);
+}
+
+export async function fetchArchivedQuoteDraftsBatchFromSheet(
+  spreadsheetUrlOrId: string,
+  accessToken: string,
+  targets: Array<{ id: string; rowNumber?: number }>,
+  storeSheetTitle?: string
+): Promise<Map<string, HydratedStoreQuoteDraft>> {
+  const results = new Map<string, HydratedStoreQuoteDraft>();
+  const validTargets = targets.filter((t) => Boolean(t.id && t.rowNumber && t.rowNumber >= 2));
+  if (validTargets.length === 0) return results;
+
+  const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
+  const effectiveStoreTitle = (storeSheetTitle || '').trim() || HISTORY_STORE_SHEET_TITLE;
+  const normTarget = effectiveStoreTitle.normalize('NFC').toLocaleLowerCase('vi');
+  const storeTab = metadata.allTabs.find(
+    (t) => t.title.trim().normalize('NFC').toLocaleLowerCase('vi') === normTarget
+  );
+  if (!storeTab) return results;
+
+  const maxColLetter = colIndexToLetter(Math.max(3, (storeTab.columnCount ?? 6) - 1));
+  const CHUNK_SIZE = 50;
+
+  interface BatchGetResponse {
+    valueRanges?: Array<{
+      range?: string;
+      values?: string[][];
+    }>;
+  }
+
+  for (let offset = 0; offset < validTargets.length; offset += CHUNK_SIZE) {
+    const chunk = validTargets.slice(offset, offset + CHUNK_SIZE);
+    const params = new URLSearchParams();
+    for (const target of chunk) {
+      const rowRange = formatSheetRange(
+        storeTab.title,
+        `A${target.rowNumber}:${maxColLetter}${target.rowNumber}`
+      );
+      params.append('ranges', rowRange);
+    }
+    const res = await sheetsFetch<BatchGetResponse>(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values:batchGet?${params.toString()}`,
+      accessToken
+    );
+    const valueRanges = res.valueRanges ?? [];
+    for (let i = 0; i < chunk.length; i++) {
+      const target = chunk[i]!;
+      const row = valueRanges[i]?.values?.[0];
+      if (!row || (row[0] ?? '').trim() !== target.id) continue;
+      try {
+        const updatedAt = (row[1] ?? '').trim();
+        const hydrated = buildArchivedDraftResult(
+          decodeStoreRowChunks(row.slice(3)),
+          target.rowNumber!,
+          updatedAt
+        );
+        results.set(target.id, hydrated);
+      } catch {
+        // Skip corrupted or incomplete row during background batch hydration
+      }
+    }
+  }
+
+  return results;
 }
 
 export async function upsertArchivedQuoteToSheet(

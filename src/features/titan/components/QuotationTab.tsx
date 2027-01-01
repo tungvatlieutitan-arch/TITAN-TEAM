@@ -170,6 +170,7 @@ interface QuotationTabProps {
     sourceQuoteKey: string
   ) => Promise<void> | void;
   onDeleteSavedHdn?: (id: string) => Promise<void> | void;
+  onDeleteArchivedQuote?: (archived: ArchivedQuotation) => Promise<void> | void;
 }
 
 const A4_PREVIEW_WIDTH_PX = 794;
@@ -250,6 +251,7 @@ export function QuotationTab({
   savedHdns,
   onOpenLinkedHdn,
   onDeleteSavedHdn,
+  onDeleteArchivedQuote,
 }: QuotationTabProps) {
   const previewViewportRef = useRef<HTMLDivElement>(null);
   const previewRowWrapRef = useRef<HTMLDivElement>(null);
@@ -1218,6 +1220,7 @@ export function QuotationTab({
         {...(savedHdns ? { savedHdns } : {})}
         {...(onOpenLinkedHdn ? { onOpenLinkedHdn } : {})}
         {...(onDeleteSavedHdn ? { onDeleteSavedHdn } : {})}
+        {...(onDeleteArchivedQuote ? { onDeleteArchivedQuote } : {})}
       />
 
       <CustomCatalogModals

@@ -964,7 +964,7 @@ export function saveHistoryLookupTab(tabTitle: string): boolean {
 const ARCHIVED_QUOTES_KEY = 'alu_archived_quotes_v1';
 
 export const MAX_LOCAL_ARCHIVED_QUOTES = 100;
-export const MAX_CACHED_ARCHIVED_QUOTES_WITH_SHEET = 50;
+export const MAX_CACHED_ARCHIVED_QUOTES_WITH_SHEET = 100;
 
 export function loadArchivedQuotesFromStorage(): ArchivedQuotation[] {
   try {
