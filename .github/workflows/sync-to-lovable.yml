@@ -13,6 +13,24 @@ permissions:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        repository:
+          - tienvatlieutitan
+          - danhvatlieutitan
+          - vanvatlieutitan
+          - yenvatlieutitan
+          - thachvatlieutitan
+          - duongvatlieutitan
+          - bonvatlieutitan
+          - tuyenvatlieutitan
+          - sangvatlieutitan
+          - tuanvatlieutitan
+          - toanvatlieutitan
+          - tungvatlieutitan
+          - khanhvatlieutitan
+          - chivatlieutitan
 
     steps:
       - name: Checkout TITAN-TEAM source
@@ -20,16 +38,15 @@ jobs:
         with:
           path: source
 
-      # SYNC TO TIEN
-      - name: Checkout TIEN
+      - name: Checkout destination repository
         uses: actions/checkout@v4
         with:
-          repository: tungvatlieutitan-arch/tienvatlieutitan
+          repository: tungvatlieutitan-arch/${{ matrix.repository }}
           token: ${{ secrets.TITAN_TEAM_APP_TOKEN }}
           ref: main
-          path: target-tien
+          path: target
 
-      - name: Sync to TIEN
+      - name: Sync code to destination
         run: |
           rsync -a --delete \
             --exclude='.git/' \
@@ -37,45 +54,16 @@ jobs:
             --exclude='node_modules/' \
             --exclude='dist/' \
             --exclude='.env' \
-            source/ target-tien/
+            source/ target/
 
-          git -C target-tien config user.name "github-actions[bot]"
-          git -C target-tien config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git -C target-tien add -A
+          git -C target config user.name "github-actions[bot]"
+          git -C target config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          if ! git -C target-tien diff --cached --quiet; then
-            git -C target-tien commit -m "Sync code from TITAN-TEAM"
-            git -C target-tien push origin main
-          else
-            echo "No changes to sync."
-          fi
+          git -C target add -A
 
-      # SYNC TO DANH
-      - name: Checkout DANH
-        uses: actions/checkout@v4
-        with:
-          repository: tungvatlieutitan-arch/danhvatlieutitan
-          token: ${{ secrets.TITAN_TEAM_APP_TOKEN }}
-          ref: main
-          path: target-danh
-
-      - name: Sync to DANH
-        run: |
-          rsync -a --delete \
-            --exclude='.git/' \
-            --exclude='.github/' \
-            --exclude='node_modules/' \
-            --exclude='dist/' \
-            --exclude='.env' \
-            source/ target-danh/
-
-          git -C target-danh config user.name "github-actions[bot]"
-          git -C target-danh config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git -C target-danh add -A
-
-          if ! git -C target-danh diff --cached --quiet; then
-            git -C target-danh commit -m "Sync code from TITAN-TEAM"
-            git -C target-danh push origin main
+          if ! git -C target diff --cached --quiet; then
+            git -C target commit -m "Sync code from TITAN-TEAM"
+            git -C target push origin main
           else
             echo "No changes to sync."
           fi
