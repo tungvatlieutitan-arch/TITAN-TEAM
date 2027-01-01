@@ -1,0 +1,51 @@
+
+name: Sync TITAN-TEAM to Lovable
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout TITAN-TEAM source
+        uses: actions/checkout@v4
+
+      - name: Checkout TITAN-TEAM-APP destination
+        uses: actions/checkout@v4
+        with:
+          repository: tungvatlieutitan-arch/TITAN-TEAM-APP
+          token: ${{ secrets.TITAN_TEAM_APP_TOKEN }}
+          ref: main
+          path: target
+
+      - name: Copy source files to destination
+        run: |
+          rsync -a \
+            --exclude='.git/' \
+            --exclude='.github/' \
+            --exclude='target/' \
+            --exclude='node_modules/' \
+            --exclude='dist/' \
+            --exclude='.env' \
+            ./ target/
+
+      - name: Commit and push changes
+        run: |
+          git -C target config user.name "github-actions[bot]"
+          git -C target config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C target add -A
+
+          if ! git -C target diff --cached --quiet; then
+            git -C target commit -m "Sync code from TITAN-TEAM"
+            git -C target push origin main
+          else
+            echo "No changes to sync."
+          fi
