@@ -40,10 +40,8 @@ import {
   ensureDirectoryWritePermission,
   getCustomerSubfolderIfExists,
   getStoredExportDirHandle,
-  loadExportRootPathLabel,
   pickExportDirectory,
   sanitizeFolderName,
-  saveExportRootPathLabel,
   triggerBrowserDownload,
   writeBlobToDirectory,
 } from './services/saveFolder';
@@ -644,9 +642,6 @@ export default function App() {
   const [needsAuth, setNeedsAuth] = useState<boolean>(true);
   const [isLoggingIn, setIsLoggingIn] = useState<boolean>(false);
   const [authResolved, setAuthResolved] = useState<boolean>(false);
-  const [exportRootPathLabel, setExportRootPathLabel] = useState<string>(() =>
-    loadExportRootPathLabel()
-  );
   const [exportRootHandle, setExportRootHandle] = useState<FileSystemDirectoryHandle | null>(null);
   const [missingFolderConfirm, setMissingFolderConfirm] = useState<{
     fileName: string;
@@ -8947,11 +8942,6 @@ export default function App() {
             onCreateUnifiedTab={handleCreateUnifiedTab}
             unifiedDataSectionRef={unifiedDataSectionRef}
             autoExpandUnifiedTrigger={autoExpandUnifiedTrigger}
-            exportRootPathLabel={exportRootPathLabel}
-            onChangeExportRootPathLabel={(val) => {
-              setExportRootPathLabel(val);
-              saveExportRootPathLabel(val);
-            }}
             exportRootFolderName={exportRootHandle?.name ?? null}
             onPickExportRootFolder={async () => {
               try {

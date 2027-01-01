@@ -52,8 +52,6 @@ interface SettingsTabProps {
   onCreateUnifiedTab: (kind: UnifiedTabKind, tabTitle: string) => Promise<boolean>;
   unifiedDataSectionRef?: React.RefObject<HTMLDivElement | null>;
   autoExpandUnifiedTrigger?: number;
-  exportRootPathLabel: string;
-  onChangeExportRootPathLabel: (value: string) => void;
   exportRootFolderName: string | null;
   onPickExportRootFolder: () => Promise<{ ok: boolean; name?: string; message?: string }>;
   onClearExportRootFolder: () => Promise<void>;
@@ -105,8 +103,6 @@ export function SettingsTab({
   onCreateUnifiedTab,
   unifiedDataSectionRef,
   autoExpandUnifiedTrigger,
-  exportRootPathLabel,
-  onChangeExportRootPathLabel,
   exportRootFolderName,
   onPickExportRootFolder,
   onClearExportRootFolder,
@@ -265,54 +261,35 @@ export function SettingsTab({
           )}
         </div>
 
-        <div className="mt-4 grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
-          <div>
-            <label
-              htmlFor="export-root-path-input"
-              className="block text-xs font-medium text-[#556877]"
-            >
-              Đường dẫn lưu trữ trên máy tính
-            </label>
-            <input
-              id="export-root-path-input"
-              type="text"
-              placeholder="C:\Users\Titanteam\OneDrive\"
-              value={exportRootPathLabel}
-              onChange={(e) => onChangeExportRootPathLabel(e.target.value)}
-              className="mt-1.5 h-10 w-full rounded-md border border-[#DCE6EA] bg-white px-3 font-mono text-sm text-[#16232E] focus:border-[#0F8C7D] focus:outline-none"
-            />
-          </div>
-          <div className="flex items-end gap-2">
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={!pickerSupported || pickingFolder}
+            onClick={() => void handlePickFolder()}
+            className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0F8C7D] px-4 text-sm font-medium text-white transition-colors hover:bg-[#0C7568] disabled:cursor-not-allowed disabled:bg-[#9FB7B3] whitespace-nowrap"
+          >
+            <FolderOpen className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{exportRootFolderName ? 'Đổi thư mục gốc' : 'Chọn thư mục gốc'}</span>
+          </button>
+          {exportRootFolderName && (
             <button
               type="button"
-              disabled={!pickerSupported || pickingFolder}
-              onClick={() => void handlePickFolder()}
-              className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0F8C7D] px-4 text-sm font-medium text-white transition-colors hover:bg-[#0C7568] disabled:cursor-not-allowed disabled:bg-[#9FB7B3] whitespace-nowrap"
+              onClick={() => void handleClearFolder()}
+              title="Bỏ chọn thư mục gốc"
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-[#DCE6EA] bg-white px-3 text-sm font-medium text-[#556877] transition-colors hover:bg-[#FDF2F0] hover:text-[#C93B2B] whitespace-nowrap"
             >
-              <FolderOpen className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>{exportRootFolderName ? 'Đổi thư mục gốc' : 'Chọn thư mục gốc'}</span>
+              <Trash2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>Bỏ chọn</span>
             </button>
-            {exportRootFolderName && (
-              <button
-                type="button"
-                onClick={() => void handleClearFolder()}
-                title="Bỏ chọn thư mục gốc"
-                className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-[#DCE6EA] bg-white px-3 text-sm font-medium text-[#556877] transition-colors hover:bg-[#FDF2F0] hover:text-[#C93B2B] whitespace-nowrap"
-              >
-                <Trash2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>Bỏ chọn</span>
-              </button>
-            )}
-          </div>
+          )}
         </div>
 
         <p className="mt-3 text-xs leading-5 text-[#556877]">
           {pickerSupported ? (
             <>
-              Vì lý do bảo mật trình duyệt, website không thể tự ghi vào đường dẫn gõ tay mà cần bạn
-              bấm <strong>Chọn thư mục gốc</strong> (trình duyệt Chrome / Edge) để cấp quyền 1 lần.
-              Sau đó mỗi khi xuất file, nếu chưa có thư mục con của khách hàng, hệ thống sẽ hỏi bạn
-              có muốn tạo mới rồi lưu vào đó không.
+              Bấm <strong>Chọn thư mục gốc</strong> (trình duyệt Chrome / Edge) để cấp quyền 1 lần.
+              Khi xuất file, nếu chưa có thư mục con của khách hàng, hệ thống sẽ hỏi bạn có muốn tạo
+              mới rồi lưu vào đó không.
             </>
           ) : (
             <>
