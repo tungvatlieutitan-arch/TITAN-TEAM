@@ -28,7 +28,7 @@ jobs:
 
       - name: Copy source files to destination
         run: |
-          rsync -a \
+          rsync -a --delete \
             --exclude='.git/' \
             --exclude='.github/' \
             --exclude='target/' \
