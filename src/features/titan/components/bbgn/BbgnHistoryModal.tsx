@@ -1495,18 +1495,6 @@ export function BbgnHistoryModal({
                 },
               }
             : {})}
-          {...(onDeleteSavedHdn &&
-          (previewHdnState.linkedHdn?.id || previewHdnState.linkedArchived?.id)
-            ? {
-                onDelete: async () => {
-                  const targetId =
-                    previewHdnState.linkedHdn?.id || previewHdnState.linkedArchived?.id || '';
-                  if (!targetId) return;
-                  await onDeleteSavedHdn(targetId);
-                  setPreviewHdnState(null);
-                },
-              }
-            : {})}
         />
       )}
     </div>

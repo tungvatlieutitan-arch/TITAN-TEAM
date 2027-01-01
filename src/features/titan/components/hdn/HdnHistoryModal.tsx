@@ -1565,17 +1565,6 @@ export function HdnHistoryModal({
               ).finally(() => onClose());
             }
           }}
-          {...(previewState.record?.id || previewState.linkedArchived?.id
-            ? {
-                onDelete: async () => {
-                  const targetId =
-                    previewState.record?.id || previewState.linkedArchived?.id || '';
-                  if (!targetId) return;
-                  await onDeleteSavedHdn(targetId);
-                  setPreviewState(null);
-                },
-              }
-            : {})}
         />
       )}
 

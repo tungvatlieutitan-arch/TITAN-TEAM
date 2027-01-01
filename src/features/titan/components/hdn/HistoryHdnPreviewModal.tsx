@@ -1,8 +1,7 @@
-import { FileDown, FolderOpen, Loader2, Trash2, X } from 'lucide-react';
+import { FileDown, FolderOpen, Loader2, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { HdnDraft, SellerProfile } from '../../types/business';
 import { exportElementToA4Pdf } from '../../utils/exportQuotationPdf';
-import { ConfirmModal } from '../ConfirmModal';
 import { computeDocumentTotals } from '../quotation/quotationHelpers';
 import { HdnPreview } from './HdnPreview';
 
@@ -16,7 +15,6 @@ interface HistoryHdnPreviewModalProps {
   seller: SellerProfile;
   onClose: () => void;
   onReopen?: () => void;
-  onDelete?: () => Promise<void> | void;
   reopenLabel?: string;
 }
 
@@ -30,14 +28,11 @@ export function HistoryHdnPreviewModal({
   seller,
   onClose,
   onReopen,
-  onDelete,
   reopenLabel = 'Mở lại',
 }: HistoryHdnPreviewModalProps) {
   const previewSheetRef = useRef<HTMLElement | null>(null);
   const [isExporting, setIsExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
-  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
-  const [isDeleting, setIsDeleting] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -139,22 +134,6 @@ export function HistoryHdnPreviewModal({
                 <span>{reopenLabel}</span>
               </button>
             )}
-            {onDelete && (
-              <button
-                type="button"
-                disabled={isDeleting}
-                onClick={() => setConfirmDeleteOpen(true)}
-                aria-label="Xóa hóa đơn nháp"
-                title="Xóa hóa đơn nháp"
-                className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-[#F2C7C1] bg-white text-[#C93B2B] transition-colors hover:bg-[#FDF2F0] disabled:opacity-60"
-              >
-                {isDeleting ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                ) : (
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                )}
-              </button>
-            )}
             <button
               type="button"
               onClick={onClose}
@@ -187,35 +166,6 @@ export function HistoryHdnPreviewModal({
           </div>
         </div>
       </div>
-
-      {onDelete && (
-        <ConfirmModal
-          open={confirmDeleteOpen}
-          variant="danger"
-          busy={isDeleting}
-          title="Xóa hóa đơn nháp"
-          description={`Bạn có chắc muốn xóa hóa đơn nháp "${invoiceLabel}"?`}
-          confirmLabel="Xóa HĐN"
-          onCancel={() => {
-            if (!isDeleting) setConfirmDeleteOpen(false);
-          }}
-          onConfirm={() => {
-            setIsDeleting(true);
-            void Promise.resolve(onDelete())
-              .then(() => {
-                setConfirmDeleteOpen(false);
-                onClose();
-              })
-              .catch((err) => {
-                setExportError(
-                  err instanceof Error ? err.message : 'Không xóa được hóa đơn nháp.'
-                );
-                setConfirmDeleteOpen(false);
-              })
-              .finally(() => setIsDeleting(false));
-          }}
-        />
-      )}
     </div>
   );
 }

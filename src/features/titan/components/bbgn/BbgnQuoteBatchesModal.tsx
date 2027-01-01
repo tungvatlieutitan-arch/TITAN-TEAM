@@ -6,7 +6,6 @@ import {
   FilePlus2,
   FolderOpen,
   Loader2,
-  Trash2,
   X,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
@@ -36,7 +35,7 @@ interface BbgnQuoteBatchesModalProps {
   isCompleted: boolean;
   onEnsureArchivedLoaded: (archived: ArchivedQuotation) => Promise<ArchivedQuotation | null>;
   onOpenBatch: (record: ArchivedBbgn, mode: 'reopen' | 'duplicate') => Promise<void> | void;
-  onDeleteBatch: (record: ArchivedBbgn) => Promise<void> | void;
+  onDeleteBatch?: (record: ArchivedBbgn) => Promise<void> | void;
   onCreateNewBatch: (existingBatches: BbgnDraft[]) => Promise<void> | void;
   onToggleCompleted: (completed: boolean) => Promise<void> | void;
   seller?: SellerProfile;
@@ -57,7 +56,6 @@ export function BbgnQuoteBatchesModal({
   isCompleted,
   onEnsureArchivedLoaded,
   onOpenBatch,
-  onDeleteBatch,
   onCreateNewBatch,
   onToggleCompleted,
   seller,
@@ -69,7 +67,6 @@ export function BbgnQuoteBatchesModal({
   const [isToggling, setIsToggling] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
   const [busyBatchId, setBusyBatchId] = useState<string | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<ArchivedBbgn | null>(null);
   const [confirmCompleteShortfall, setConfirmCompleteShortfall] = useState(false);
   const [previewBatch, setPreviewBatch] = useState<ArchivedBbgn | null>(null);
 
@@ -413,16 +410,6 @@ export function BbgnQuoteBatchesModal({
                         <Copy className="h-3.5 w-3.5 text-[#556877]" aria-hidden="true" />
                         <span>Nhân bản</span>
                       </button>
-
-                      <button
-                        type="button"
-                        disabled={busyBatchId !== null}
-                        aria-label={`Xóa đợt giao ${batchNo}`}
-                        onClick={() => setDeleteTarget(rec)}
-                        className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-[#DCE6EA] text-[#556877] hover:bg-[#FDF2F0] hover:text-[#C93B2B]"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
                     </div>
                   </div>
                 );
@@ -432,38 +419,6 @@ export function BbgnQuoteBatchesModal({
         </div>
       </div>
 
-      <ConfirmModal
-        open={Boolean(deleteTarget)}
-        variant="danger"
-        title="Xóa đợt giao BBGN"
-        description={
-          deleteTarget
-            ? `Bạn có chắc muốn xóa Đợt ${deleteTarget.batchNumber ?? ''} (${
-                deleteTarget.bbgnNumber || 'Chưa đặt số'
-              })?`
-            : ''
-        }
-        confirmLabel="Xóa"
-        onCancel={() => setDeleteTarget(null)}
-        onConfirm={() => {
-          if (!deleteTarget) return;
-          const target = deleteTarget;
-          setDeleteTarget(null);
-          void Promise.resolve(onDeleteBatch(target)).then(() => {
-            if (hydratedArchived?.bbgnDrafts && target.batchId) {
-              const remaining = hydratedArchived.bbgnDrafts.filter(
-                (b) => b.bbgnBatchId !== target.batchId
-              );
-              setHydratedArchived({
-                ...hydratedArchived,
-                bbgnDrafts: remaining,
-                bbgnCount: remaining.length,
-                hasBbgn: remaining.length > 0,
-              });
-            }
-          });
-        }}
-      />
       <ConfirmModal
         open={confirmCompleteShortfall}
         title="Xác nhận chốt Đã giao đủ"

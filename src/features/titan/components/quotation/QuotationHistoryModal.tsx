@@ -1059,133 +1059,47 @@ export function QuotationHistoryModal({
           </button>
         </div>
 
-        {/* 2-Tab Switcher */}
-        <div
-          role="tablist"
-          aria-label="Chọn thao tác báo giá"
-          className="flex border-b border-[#DCE6EA] bg-[#F6FAFB] px-5"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'save'}
-            onClick={() => {
-              setActiveTab('save');
-              setLinkFeedback(null);
-            }}
-            className={`inline-flex items-center gap-2 border-b-2 px-4 py-3 text-sm font-medium transition-colors ${
-              activeTab === 'save'
-                ? 'border-[#0F8C7D] text-[#0F8C7D]'
-                : 'border-transparent text-[#556877] hover:text-[#16232E]'
-            }`}
-          >
-            <Save className="h-4 w-4" aria-hidden="true" />
-            <span>Lưu Báo giá các hạng mục</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'history'}
-            onClick={() => {
-              setActiveTab('history');
-              setLinkFeedback(null);
-            }}
-            className={`inline-flex items-center gap-2 border-b-2 px-4 py-3 text-sm font-medium transition-colors ${
-              activeTab === 'history'
-                ? 'border-[#0F8C7D] text-[#0F8C7D]'
-                : 'border-transparent text-[#556877] hover:text-[#16232E]'
-            }`}
-          >
+        {/* Single Header Bar + Save Current BG Button */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#DCE6EA] bg-[#F6FAFB] px-5">
+          <div className="inline-flex items-center gap-2 border-b-2 border-[#0F8C7D] py-3 text-sm font-medium text-[#0F8C7D]">
             <History className="h-4 w-4" aria-hidden="true" />
             <span>Tra cứu lịch sử đơn hàng ({mergedEntries.length})</span>
+          </div>
+
+          <button
+            type="button"
+            disabled={isSavingQuotationHistory}
+            onClick={() => void onSaveQuotationHistory()}
+            className="my-2 inline-flex h-8 items-center gap-1.5 rounded-md bg-[#0F8C7D] px-3 text-xs font-semibold text-white transition-colors hover:bg-[#0C7568] disabled:opacity-60 whitespace-nowrap"
+          >
+            {isSavingQuotationHistory ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <Save className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            <span>{isSavingQuotationHistory ? 'Đang lưu…' : 'Lưu BG hiện tại'}</span>
           </button>
         </div>
 
         {/* Body */}
-        {activeTab === 'save' ? (
-          <div className="flex-1 space-y-4 overflow-y-auto px-5 py-5">
-            {needsAuth && (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#E8CFA0] bg-[#FEF7E6] px-4 py-3 text-xs text-[#6E4200]">
-                <span>Đăng nhập Google để lưu và đồng bộ báo giá trực tiếp lên Google Sheet.</span>
-                <GoogleSignInButton onClick={() => void onGoogleLogin()} disabled={isLoggingIn} />
-              </div>
-            )}
-
-            {(!isSaveLinkConnected || Boolean(quotationSheetError)) && (
-              <div className="rounded-lg border border-[#DCE6EA] bg-[#F6FAFB] px-4 py-3">
-                <div className="flex flex-wrap items-center justify-between gap-2.5">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2 text-xs font-semibold text-[#16232E]">
-                      <AlertTriangle className="h-4 w-4 shrink-0 text-[#B45309]" aria-hidden="true" />
-                      <span>Chưa kết nối file Dữ liệu Báo giá Hạng mục &amp; Đơn hàng</span>
-                    </div>
-                    <p className="mt-1 text-[11px] text-[#556877]">
-                      Vui lòng kết nối link Google Sheet tại mục CÀI ĐẶT → Đồng bộ Google Sheet.
-                    </p>
-                  </div>
-                  <div className="flex shrink-0 flex-wrap items-center gap-2">
-                    {onOpenSyncSettings && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onClose();
-                          onOpenSyncSettings();
-                        }}
-                        className="inline-flex h-8 items-center gap-1 rounded-md border border-[#0F8C7D]/35 bg-[#EBF7F5] px-2.5 text-xs font-semibold text-[#0C7568] transition-colors hover:bg-[#D9EFEA] whitespace-nowrap"
-                      >
-                        <span>Nhập link tại CÀI ĐẶT</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-                {quotationSheetError && (
-                  <div
-                    role="alert"
-                    className="mt-2 flex items-start gap-2 rounded-md border border-[#F2C7C1] bg-[#FDF2F0] px-3 py-2 text-xs text-[#C93B2B]"
-                  >
-                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span className="break-words">{quotationSheetError}</span>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Current Quotation Summary */}
-            <div className="rounded-lg border border-[#DCE6EA] bg-white p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#EFF5F7] pb-2.5">
-                <span className="text-xs font-semibold tracking-wide text-[#556877]">
-                  Báo giá hiện tại
-                </span>
-                <span className="font-mono text-sm font-semibold text-[#0F8C7D]">
-                  {draft.quoteNumber || 'Chưa đặt số BG'}
-                </span>
-              </div>
-              <dl className="mt-3 grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-2">
-                <div>
-                  <dt className="text-[#556877]">Khách hàng</dt>
-                  <dd className="mt-0.5 font-medium text-[#16232E]">
-                    {draft.customerName || 'Chưa nhập tên công ty'}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-[#556877]">Ngày báo giá</dt>
-                  <dd className="mt-0.5 font-mono text-[#16232E]">
-                    {formatIsoToViDate(draft.quoteDate)}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-[#556877]">Số hạng mục</dt>
-                  <dd className="mt-0.5 font-mono font-semibold text-[#16232E]">
-                    {draftSummary.validItems}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-[#556877]">Tổng cộng (gồm VAT)</dt>
-                  <dd className="mt-0.5 font-mono font-bold text-[#16232E] tabular-nums">
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            {/* History Store Sheet Link + Search */}
+            <div className="space-y-3 border-b border-[#EFF5F7] bg-[#F6FAFB] px-5 py-3.5">
+              {/* Compact Current BG Summary */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#CBE7E2] bg-[#EFFAF8] px-3.5 py-2 text-xs text-[#16232E]">
+                <div className="min-w-0">
+                  <span className="font-semibold text-[#0C7568]">BG đang mở: </span>
+                  <span className="font-mono font-semibold">{draft.quoteNumber || 'Chưa đặt số BG'}</span>
+                  {draft.customerName ? ` · ${draft.customerName}` : ''}
+                  {` · ${draftSummary.validItems} hạng mục · `}
+                  <span className="font-mono font-semibold tabular-nums">
                     {formatVnd(draftSummary.total)} đ
-                  </dd>
+                  </span>
                 </div>
-              </dl>
+                <span className="text-[11px] text-[#556877]">
+                  Tự động lưu kèm các hạng mục khi lưu BG
+                </span>
+              </div>
 
               {quotationHistoryStatus && (
                 <div
@@ -1195,14 +1109,14 @@ export function QuotationHistoryModal({
                       ? 'alert'
                       : 'status'
                   }
-                  className={`mt-3 flex items-start gap-2 rounded-md px-3 py-2 text-xs ${
+                  className={`flex items-start gap-2 rounded-md px-3 py-2 text-xs ${
                     quotationHistoryStatus.kind === 'success'
                       ? 'border border-[#0F8C7D]/25 bg-[#EBF7F5] text-[#0C7568]'
                       : quotationHistoryStatus.kind === 'error'
                         ? 'border border-[#F2C7C1] bg-[#FDF2F0] text-[#C93B2B]'
                         : quotationHistoryStatus.kind === 'warning'
                           ? 'border border-[#E8CFA0] bg-[#FEF7E6] text-[#7A5000]'
-                          : 'border border-[#DCE6EA] bg-[#F6FAFB] text-[#16232E]'
+                          : 'border border-[#DCE6EA] bg-white text-[#16232E]'
                   }`}
                 >
                   {quotationHistoryStatus.kind === 'success' ? (
@@ -1221,31 +1135,6 @@ export function QuotationHistoryModal({
                 </div>
               )}
 
-              <div className="mt-4 flex justify-end">
-                <button
-                  type="button"
-                  disabled={isSavingQuotationHistory}
-                  onClick={() => void onSaveQuotationHistory()}
-                  className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0F8C7D] px-5 text-sm font-semibold text-white transition-colors hover:bg-[#0C7568] disabled:opacity-65 whitespace-nowrap"
-                >
-                  {isSavingQuotationHistory ? (
-                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <Save className="h-4 w-4" aria-hidden="true" />
-                  )}
-                  <span>
-                    {isSavingQuotationHistory
-                      ? 'Đang lưu…'
-                      : 'Lưu Báo giá các hạng mục & Đơn hàng'}
-                  </span>
-                </button>
-              </div>
-            </div>
-          </div>
-        ) : (
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            {/* History Store Sheet Link + Search */}
-            <div className="space-y-3 border-b border-[#EFF5F7] bg-[#F6FAFB] px-5 py-3.5">
               {needsAuth && (
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#E8CFA0] bg-[#FEF7E6] px-3 py-2 text-xs text-[#6E4200]">
                   <span>Đăng nhập Google để đọc/ghi Sheet Lịch sử Báo giá.</span>
@@ -1579,7 +1468,6 @@ export function QuotationHistoryModal({
               )}
             </div>
           </div>
-        )}
       </div>
 
       {previewEntry && previewDraft && (
@@ -1705,22 +1593,6 @@ export function QuotationHistoryModal({
               )
             ).finally(() => onClose());
           }}
-          {...(onDeleteSavedHdn &&
-          (previewHdnState.linkedHdn?.id ||
-            (previewHdnState.entry.kind === 'archived' && previewHdnState.entry.archived.id))
-            ? {
-                onDelete: async () => {
-                  const targetId =
-                    previewHdnState.linkedHdn?.id ||
-                    (previewHdnState.entry.kind === 'archived'
-                      ? previewHdnState.entry.archived.id
-                      : '');
-                  if (!targetId) return;
-                  await onDeleteSavedHdn(targetId);
-                  setPreviewHdnState(null);
-                },
-              }
-            : {})}
         />
       )}
     </div>
