@@ -175,28 +175,30 @@ export function SellerSettingsSection({
 
   return (
     <section
-      className="border-y border-[#DCE6EA] py-5"
-      aria-labelledby="quotation-setup-heading"
+      className="mb-5 rounded-xl border border-[#DCE6EA] bg-white p-5"
+      aria-labelledby="company-staff-settings-heading"
     >
       <div className="flex items-start justify-between gap-4">
-        <div>
-          <p className="text-xs font-semibold tracking-wide text-[#556877]">Cài đặt riêng</p>
-          <h2
-            id="quotation-setup-heading"
-            className="mt-1 text-lg font-semibold text-[#16232E]"
-          >
-            Thông tin bên báo giá
-          </h2>
-          <p className="mt-1 text-xs leading-5 text-[#556877]">
-            Tự lưu trên trình duyệt này ({seller.companyName || 'Chưa đặt tên'}).
-          </p>
+        <div className="flex items-start gap-2.5">
+          <Building2 className="mt-0.5 h-5 w-5 shrink-0 text-[#0F8C7D]" aria-hidden="true" />
+          <div>
+            <h2
+              id="company-staff-settings-heading"
+              className="text-base font-semibold text-[#16232E]"
+            >
+              Thông tin Công ty và Nhân viên
+            </h2>
+            <p className="mt-0.5 text-xs leading-5 text-[#556877]">
+              Tự lưu trên trình duyệt và đồng bộ qua Cấu hình hệ thống (
+              {seller.companyName || 'Chưa đặt tên'}).
+            </p>
+          </div>
         </div>
         <button
           type="button"
           onClick={() => setSellerOpen((v) => !v)}
           className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#DCE6EA] bg-white px-3 text-xs font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] whitespace-nowrap shrink-0"
         >
-          <Building2 className="h-3.5 w-3.5 text-[#0F8C7D]" aria-hidden="true" />
           <span>{sellerOpen ? 'Thu gọn' : 'Chỉnh sửa'}</span>
           {sellerOpen ? (
             <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
@@ -284,7 +286,7 @@ export function SellerSettingsSection({
                 <input
                   id="seller-salespersonName"
                   type="text"
-                  placeholder="VD: Mr. Tiến / Nguyễn Văn A"
+                  placeholder="Ms Nguyễn Thị Mỹ Tiên"
                   value={seller.salespersonName ?? ''}
                   onChange={(e) => updateSellerField('salespersonName', e.target.value)}
                   style={{ color: seller.phoneColor || '#16232E' }}
@@ -746,7 +748,7 @@ export function SellerSettingsSection({
                 <input
                   id="seller-signerName"
                   type="text"
-                  placeholder="VD: Nguyễn Văn Tùng"
+                  placeholder="Ms Nguyễn Thị Mỹ Tiên"
                   value={seller.signerName || ''}
                   onChange={(e) => updateSellerField('signerName', e.target.value)}
                   className="mt-1.5 h-10 w-full rounded-md border border-[#DCE6EA] bg-white px-3 text-sm text-[#16232E] placeholder:text-[#8496A4] focus:border-[#0F8C7D] focus:outline-none"

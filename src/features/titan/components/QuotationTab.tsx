@@ -66,7 +66,6 @@ import {
   type QueuedQuoteSaveStatus,
   type SaveQueuedQuoteResult,
 } from './quotation/QuotationQueueBar';
-import { SellerSettingsSection } from './quotation/SellerSettingsSection';
 import { computeDocumentTotals, type GroupedQuotationHistory } from './quotation/quotationHelpers';
 
 interface QuotationTabProps {
@@ -951,8 +950,6 @@ export function QuotationTab({
 
       <div className="space-y-8 py-7">
         <div className="no-print space-y-7">
-          <SellerSettingsSection seller={seller} onUpdateSeller={onUpdateSeller} />
-
           <QuotationCustomerSection
             customers={customers}
             draft={draft}

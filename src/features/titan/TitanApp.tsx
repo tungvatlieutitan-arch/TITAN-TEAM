@@ -8971,6 +8971,8 @@ export default function App() {
             onCreateUnifiedTab={handleCreateUnifiedTab}
             unifiedDataSectionRef={unifiedDataSectionRef}
             autoExpandUnifiedTrigger={autoExpandUnifiedTrigger}
+            seller={seller}
+            onUpdateSeller={handleUpdateSeller}
             exportRootFolderName={exportRootHandle?.name ?? null}
             onPickExportRootFolder={async () => {
               try {

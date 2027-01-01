@@ -2,10 +2,12 @@ import { AlertCircle, CheckCircle2, FolderOpen, HardDrive, Settings, Trash2 } fr
 import { useEffect, useRef, useState } from 'react';
 import type { SheetMetadata } from '../services/googleSheets';
 import { isDirectoryPickerSupported } from '../services/saveFolder';
+import type { SellerProfile } from '../types/business';
 import {
   GoogleSheetsConnectionCard,
   type UnifiedTabKind,
 } from './lookup/GoogleSheetsConnectionCard';
+import { SellerSettingsSection } from './quotation/SellerSettingsSection';
 
 interface SettingsTabProps {
   googleUserEmail: string | null;
@@ -56,6 +58,8 @@ interface SettingsTabProps {
   onPickExportRootFolder: () => Promise<{ ok: boolean; name?: string; message?: string }>;
   onClearExportRootFolder: () => Promise<void>;
   returningToTabLabel?: string | null;
+  seller: SellerProfile;
+  onUpdateSeller: (next: SellerProfile) => void;
 }
 
 export function SettingsTab({
@@ -107,6 +111,8 @@ export function SettingsTab({
   onPickExportRootFolder,
   onClearExportRootFolder,
   returningToTabLabel,
+  seller,
+  onUpdateSeller,
 }: SettingsTabProps) {
   const customerSheetInputRef = useRef<HTMLInputElement>(null);
   const [sheetInput, setSheetInput] = useState(sheetUrl);
@@ -168,7 +174,8 @@ export function SettingsTab({
           <div>
             <h1 className="text-xl font-bold text-[#16232E] sm:text-2xl">Cài đặt hệ thống</h1>
             <p className="text-xs text-[#556877] sm:text-sm">
-              Đăng nhập Google, đồng bộ Google Sheet và chọn thư mục lưu file xuất ra trên máy tính.
+              Đăng nhập Google, đồng bộ Google Sheet, cập nhật thông tin công ty/nhân viên và chọn
+              thư mục lưu file xuất ra trên máy tính.
             </p>
           </div>
         </div>
@@ -237,6 +244,9 @@ export function SettingsTab({
           ? { autoExpandUnifiedTrigger }
           : {})}
       />
+
+      {/* Company & Staff Settings */}
+      <SellerSettingsSection seller={seller} onUpdateSeller={onUpdateSeller} />
 
       {/* Local Computer Export Folder Settings */}
       <section className="rounded-xl border border-[#DCE6EA] bg-white p-5">
