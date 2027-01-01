@@ -79,7 +79,6 @@ import {
   isDsDonHangTab,
   isDsHangMucTab,
   bumpSyncVersionInSheet,
-  readSyncVersionsFromSheet,
   releaseActiveDocLock,
   saveSystemConfigToSheet,
   setCustomerFirstBbgnDateIfEmpty,
@@ -87,7 +86,7 @@ import {
   SheetsAuthError,
   SheetConflictError,
   sortUnifiedTabsInSpreadsheet,
-  syncActiveDocLock,
+  syncLocksAndVersionsFromSheet,
   syncAllQuotesToCompactItemsSheet,
   type SyncVersionSection,
   type SyncVersions,
@@ -113,14 +112,19 @@ import {
   loadActiveBbgnDraft,
   loadActiveHdnDraft,
   loadActiveQuoteDraft,
+  loadArchivedBbgnsFromIdb,
   loadArchivedBbgnsFromStorage,
+  loadArchivedHdnsFromIdb,
   loadArchivedHdnsFromStorage,
+  loadArchivedQuotesFromIdb,
   loadArchivedQuotesFromStorage,
   loadBbgnDefaults,
+  loadBbgnQueueFromIdb,
   loadBbgnQueueFromStorage,
   loadGoogleSheetTab,
   loadGoogleSheetUrl,
   loadHdnDefaults,
+  loadHdnQueueFromIdb,
   loadHdnQueueFromStorage,
   loadHistoryLookupSheetUrl,
   loadHistoryLookupTab,
@@ -130,6 +134,7 @@ import {
   loadQuotationDefaults,
   loadQuotationLookupSheetUrl,
   loadQuotationLookupTab,
+  loadQuotationQueueFromIdb,
   loadQuotationQueueFromStorage,
   loadQuotationSheetTab,
   loadQuotationSheetUrl,
@@ -954,6 +959,64 @@ export default function App() {
   const [hdnDraft, setHdnDraft] = useState<HdnDraft>(
     () => loadActiveHdnDraft() ?? createEmptyHdnDraft(loadHdnDefaults())
   );
+
+  // Hydrate all 6 bulky history/queue collections from IndexedDB on mount (and migrate any legacy localStorage copies once)
+  useEffect(() => {
+    let cancelled = false;
+    const migrateOrHydrate = <T,>(
+      loadIdb: () => Promise<T[] | null>,
+      saveIdbOnly: (items: T[]) => boolean,
+      setter: React.Dispatch<React.SetStateAction<T[]>>,
+      onHydrated?: (items: T[]) => void
+    ) => {
+      void loadIdb()
+        .then((cached) => {
+          if (cancelled) return;
+          if (cached !== null) {
+            setter((prev) => {
+              if (prev.length === 0 && cached.length > 0) {
+                onHydrated?.(cached);
+                return cached;
+              }
+              return prev;
+            });
+          } else {
+            setter((prev) => {
+              if (prev.length > 0) {
+                saveIdbOnly(prev);
+              }
+              return prev;
+            });
+          }
+        })
+        .catch(() => {
+          // Non-fatal: continue with in-memory / Sheet-synced state
+        });
+    };
+
+    migrateOrHydrate(
+      loadArchivedQuotesFromIdb,
+      (items) => saveArchivedQuotesToStorage(items, MAX_LOCAL_ARCHIVED_QUOTES),
+      setArchivedQuotes
+    );
+    migrateOrHydrate(loadQuotationQueueFromIdb, saveQuotationQueueToStorage, setQuotationQueue);
+    migrateOrHydrate(
+      loadArchivedBbgnsFromIdb,
+      (items) => saveArchivedBbgnsToStorage(items, MAX_LOCAL_ARCHIVED_BBGNS),
+      setSavedBbgns
+    );
+    migrateOrHydrate(loadBbgnQueueFromIdb, saveBbgnQueueToStorage, setBbgnQueue);
+    migrateOrHydrate(
+      loadArchivedHdnsFromIdb,
+      (items) => saveArchivedHdnsToStorage(items, MAX_LOCAL_ARCHIVED_HDNS),
+      setSavedHdns
+    );
+    migrateOrHydrate(loadHdnQueueFromIdb, saveHdnQueueToStorage, setHdnQueue);
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [dnttDraft, setDnttDraft] = useState<DnttDraft>(() =>
     loadDnttDraftFromStorage(loadSellerProfile())
   );
@@ -1199,64 +1262,6 @@ export default function App() {
   const lockKindVal = currentLockDescriptor?.tabKind ?? 'quotation';
   const lockDocLabel = currentLockDescriptor?.docLabel ?? '';
   const lockUserEmail = googleUser?.email || '';
-
-  useEffect(() => {
-    const presence = tabPresenceRef.current;
-    if (!accessToken || !lockSheetUrl || !presence) {
-      setActiveLockConflicts([]);
-      return;
-    }
-
-    let cancelled = false;
-    const currentLock = lockKeyStr
-      ? { lockKey: lockKeyStr, tabKind: lockKindVal, docLabel: lockDocLabel }
-      : null;
-
-    const runHeartbeat = async () => {
-      if (document.visibilityState === 'hidden' && currentLock) return;
-      try {
-        const res = await syncActiveDocLock({
-          spreadsheetUrlOrId: lockSheetUrl,
-          accessToken,
-          deviceId: presence.deviceId,
-          deviceLabel: presence.deviceLabel,
-          userEmail: lockUserEmail,
-          currentLock,
-        });
-        if (!cancelled) {
-          setActiveLockConflicts(res.conflicts);
-        }
-      } catch {
-        // Non-fatal: lock checks must never block editing or saving documents
-      }
-    };
-
-    void runHeartbeat();
-    const timer = currentLock ? window.setInterval(() => void runHeartbeat(), 20_000) : null;
-
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        void runHeartbeat();
-      }
-    };
-    const handlePageHide = () => {
-      void releaseActiveDocLock({
-        spreadsheetUrlOrId: lockSheetUrl,
-        accessToken,
-        deviceId: presence.deviceId,
-      });
-    };
-
-    document.addEventListener('visibilitychange', handleVisibility);
-    window.addEventListener('pagehide', handlePageHide);
-
-    return () => {
-      cancelled = true;
-      if (timer !== null) window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', handleVisibility);
-      window.removeEventListener('pagehide', handlePageHide);
-    };
-  }, [accessToken, lockDocLabel, lockKeyStr, lockKindVal, lockSheetUrl, lockUserEmail]);
 
   const lastSeenSyncVersionsRef = useRef<SyncVersions | null>(null);
   const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
@@ -2683,7 +2688,7 @@ export default function App() {
     }
   }, [accessToken, systemConfigSheetUrl, syncSystemConfigFromSheet]);
 
-  // Same-machine instant sync (BroadcastChannel) + lightweight cross-machine `_SyncVersions` watcher
+  // Same-machine instant sync (BroadcastChannel) + unified single-batchGet `_ActiveLocks` + `_SyncVersions` watcher
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const handleSectionChanged = (section: SyncVersionSection) => {
@@ -2707,7 +2712,9 @@ export default function App() {
       try {
         channel = new BroadcastChannel('titan_sync_versions_v1');
         broadcastChannelRef.current = channel;
-        channel.onmessage = (event: MessageEvent<{ section?: SyncVersionSection; senderId?: string }>) => {
+        channel.onmessage = (
+          event: MessageEvent<{ section?: SyncVersionSection; senderId?: string }>
+        ) => {
           const data = event.data;
           if (!data?.section) return;
           if (data.senderId && data.senderId === tabPresenceRef.current?.deviceId) return;
@@ -2718,7 +2725,9 @@ export default function App() {
       }
     }
 
-    if (!accessToken || !lockSheetUrl) {
+    const presence = tabPresenceRef.current;
+    if (!accessToken || !lockSheetUrl || !presence) {
+      setActiveLockConflicts([]);
       return () => {
         channel?.close();
         if (broadcastChannelRef.current === channel) broadcastChannelRef.current = null;
@@ -2726,11 +2735,26 @@ export default function App() {
     }
 
     let cancelled = false;
-    const checkRemoteVersions = async () => {
+    const currentLock = lockKeyStr
+      ? { lockKey: lockKeyStr, tabKind: lockKindVal, docLabel: lockDocLabel }
+      : null;
+
+    const runUnifiedPoll = async () => {
       if (document.visibilityState === 'hidden') return;
       try {
-        const remote = await readSyncVersionsFromSheet(lockSheetUrl, accessToken);
-        if (cancelled || !remote) return;
+        const res = await syncLocksAndVersionsFromSheet({
+          spreadsheetUrlOrId: lockSheetUrl,
+          accessToken,
+          deviceId: presence.deviceId,
+          deviceLabel: presence.deviceLabel,
+          userEmail: lockUserEmail,
+          currentLock,
+        });
+        if (cancelled) return;
+        setActiveLockConflicts(res.conflicts);
+
+        const remote = res.versions;
+        if (!remote) return;
         const prev = lastSeenSyncVersionsRef.current;
         lastSeenSyncVersionsRef.current = remote;
         if (!prev) return; // Seed baseline on first read without re-downloading everything
@@ -2745,23 +2769,32 @@ export default function App() {
           handleSectionChanged('config');
         }
       } catch {
-        // Non-fatal: background version polling must never interrupt work
+        // Non-fatal: background lock/version polling must never interrupt editing or saving
       }
     };
 
-    void checkRemoteVersions();
-    const timer = window.setInterval(() => void checkRemoteVersions(), 25_000);
+    void runUnifiedPoll();
+    const timer = window.setInterval(() => void runUnifiedPoll(), 20_000);
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
-        void checkRemoteVersions();
+        void runUnifiedPoll();
       }
     };
+    const onPageHide = () => {
+      void releaseActiveDocLock({
+        spreadsheetUrlOrId: lockSheetUrl,
+        accessToken,
+        deviceId: presence.deviceId,
+      });
+    };
     document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onPageHide);
 
     return () => {
       cancelled = true;
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onPageHide);
       channel?.close();
       if (broadcastChannelRef.current === channel) broadcastChannelRef.current = null;
     };
@@ -2771,7 +2804,11 @@ export default function App() {
     historyLookupTab,
     historyStoreSheetUrl,
     historyStoreTab,
+    lockDocLabel,
+    lockKeyStr,
+    lockKindVal,
     lockSheetUrl,
+    lockUserEmail,
     selectedSheetTab,
     sheetUrl,
     syncFromGoogleSheet,
@@ -3608,6 +3645,8 @@ export default function App() {
           sheetId: sheetMeta.sheetId,
           rowNumber: customer.rowNumber,
           accessToken,
+          sheetTitle: sheetMeta.sheetTitle,
+          expectedTaxCode: customer.taxCode,
         });
         await syncFromGoogleSheet(sheetUrl, accessToken, sheetMeta.sheetTitle);
         notifyRemoteSync('customers');
@@ -4593,6 +4632,7 @@ export default function App() {
           accessToken,
           dateVi: todayVi,
           allTabs: sheetMeta.allTabs,
+          expectedTaxCode: matched.taxCode,
         });
         resolvedDate = dateRes.date;
         updatedSheet = dateRes.updated;
@@ -6627,6 +6667,9 @@ export default function App() {
       setHistoryLookupQuotes(nextLookup);
     };
 
+    const remoteErrors: string[] = [];
+    let hadRemoteSuccess = false;
+
     if (target?.isStandalone || id.startsWith('hdn|')) {
       const nextPrimary = archivedQuotesRef.current.filter((q) => q.id !== id);
       archivedQuotesRef.current = nextPrimary;
@@ -6646,17 +6689,32 @@ export default function App() {
             id,
             historyStoreTab
           );
-        } catch {
-          // Ignore remote deletion error
+          hadRemoteSuccess = true;
+        } catch (err) {
+          if (err instanceof SheetsAuthError) {
+            clearCachedAccessToken();
+            setAccessToken(null);
+            setNeedsAuth(true);
+          }
+          remoteErrors.push(
+            err instanceof Error ? err.message : 'Không xóa được HĐN độc lập trên Google Sheet.'
+          );
         }
         try {
           await deleteHdnFromStoreSheet(sheetUrlToUse, accessToken, id);
-        } catch {
-          // Ignore legacy cleanup error
+        } catch (err) {
+          if (err instanceof SheetsAuthError) {
+            clearCachedAccessToken();
+            setAccessToken(null);
+            setNeedsAuth(true);
+          }
+          remoteErrors.push(
+            err instanceof Error ? err.message : 'Không xóa được bản ghi HĐN cũ trên Google Sheet.'
+          );
         }
-      }
-      if (accessToken && sheetUrlToUse) {
-        notifyRemoteSync('orders');
+        if (hadRemoteSuccess) {
+          notifyRemoteSync('orders');
+        }
       }
     } else if (target) {
       const links: Array<{ id: string; rowNumber?: number; sheetUrl?: string }> = [];
@@ -6697,14 +6755,34 @@ export default function App() {
                 ? historyLookupTab.trim() || historyStoreTab
                 : historyStoreTab,
             });
-            notifyRemoteSync('orders');
-          } catch {
-            // Ignore remote clear error
+            hadRemoteSuccess = true;
+          } catch (err) {
+            if (err instanceof SheetsAuthError) {
+              clearCachedAccessToken();
+              setAccessToken(null);
+              setNeedsAuth(true);
+            }
+            remoteErrors.push(
+              err instanceof Error
+                ? err.message
+                : 'Không gỡ được dữ liệu HĐN trên Google Sheet.'
+            );
           }
         }
       }
+      if (hadRemoteSuccess) {
+        notifyRemoteSync('orders');
+      }
     }
-    setHdnStatus({ kind: 'success', text: 'Đã xóa hóa đơn nháp.' });
+
+    if (remoteErrors.length > 0) {
+      setHdnStatus({
+        kind: 'error',
+        text: `Đã xóa bản lưu HĐN trên máy nhưng chưa xóa được trên Google Sheet: ${remoteErrors[0]} Vui lòng kiểm tra đăng nhập/mạng và bấm Đồng bộ lại.`,
+      });
+    } else {
+      setHdnStatus({ kind: 'success', text: 'Đã xóa hóa đơn nháp.' });
+    }
   }
 
   function handleCreateHdnFromArchivedQuote(

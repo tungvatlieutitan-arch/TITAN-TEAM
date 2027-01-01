@@ -662,6 +662,34 @@ export async function appendCustomerToSheet(params: {
   return { metadata, appendedRowNumber };
 }
 
+async function assertCustomerRowTaxCodeMatches(params: {
+  spreadsheetId: string;
+  sheetTitle: string;
+  rowNumber: number;
+  expectedTaxCode?: string;
+  accessToken: string;
+  actionLabel: string;
+}): Promise<void> {
+  if (params.expectedTaxCode === undefined) return;
+  const normExpected = params.expectedTaxCode.replace(/[^0-9A-Za-z]/g, '').toUpperCase();
+  if (!normExpected) return;
+  const checkRange = formatSheetRange(
+    params.sheetTitle,
+    `C${params.rowNumber}:C${params.rowNumber}`
+  );
+  const checkRes = await sheetsFetch<{ values?: string[][] }>(
+    `${SHEETS_API_BASE}/${params.spreadsheetId}/values/${encodeURIComponent(checkRange)}`,
+    params.accessToken
+  );
+  const actualRaw = (checkRes.values?.[0]?.[0] ?? '').trim();
+  const normActual = actualRaw.replace(/[^0-9A-Za-z]/g, '').toUpperCase();
+  if (normActual && normActual !== normExpected) {
+    throw new SheetConflictError(
+      `Dòng #${params.rowNumber} trên Google Sheet DSKH đã thay đổi (MST hiện tại là "${actualRaw}", khác với "${params.expectedTaxCode}"). Vui lòng bấm Đồng bộ danh sách khách hàng rồi thử ${params.actionLabel} lại để tránh thao tác nhầm khách.`
+    );
+  }
+}
+
 export async function updateCustomerRowInSheet(params: {
   spreadsheetId: string;
   sheetId?: number;
@@ -689,24 +717,14 @@ export async function updateCustomerRowInSheet(params: {
   }
 
   // Guard against shifted rows when multiple machines edit the customer sheet concurrently
-  if (params.expectedTaxCode !== undefined) {
-    const normExpected = params.expectedTaxCode.replace(/[^0-9A-Za-z]/g, '').toUpperCase();
-    const checkRange = formatSheetRange(
-      params.sheetTitle,
-      `C${params.rowNumber}:C${params.rowNumber}`
-    );
-    const checkRes = await sheetsFetch<{ values?: string[][] }>(
-      `${SHEETS_API_BASE}/${params.spreadsheetId}/values/${encodeURIComponent(checkRange)}`,
-      params.accessToken
-    );
-    const actualRaw = (checkRes.values?.[0]?.[0] ?? '').trim();
-    const normActual = actualRaw.replace(/[^0-9A-Za-z]/g, '').toUpperCase();
-    if (normExpected && normActual && normActual !== normExpected) {
-      throw new SheetConflictError(
-        `Dòng #${params.rowNumber} trên Google Sheet DSKH đã thay đổi (MST hiện tại là "${actualRaw}", khác với "${params.expectedTaxCode}"). Vui lòng bấm Đồng bộ danh sách khách hàng rồi cập nhật lại để tránh ghi đè nhầm khách.`
-      );
-    }
-  }
+  await assertCustomerRowTaxCodeMatches({
+    spreadsheetId: params.spreadsheetId,
+    sheetTitle: params.sheetTitle,
+    rowNumber: params.rowNumber,
+    ...(params.expectedTaxCode !== undefined ? { expectedTaxCode: params.expectedTaxCode } : {}),
+    accessToken: params.accessToken,
+    actionLabel: 'cập nhật',
+  });
 
   const range = formatSheetRange(params.sheetTitle, `A${params.rowNumber}:G${params.rowNumber}`);
   await sheetsFetch(
@@ -813,7 +831,16 @@ export async function setCustomerFirstBbgnDateIfEmpty(params: {
   accessToken: string;
   dateVi: string;
   allTabs?: SheetMetadata['allTabs'];
+  expectedTaxCode?: string;
 }): Promise<{ updated: boolean; date: string }> {
+  await assertCustomerRowTaxCodeMatches({
+    spreadsheetId: params.spreadsheetId,
+    sheetTitle: params.sheetTitle,
+    rowNumber: params.rowNumber,
+    ...(params.expectedTaxCode !== undefined ? { expectedTaxCode: params.expectedTaxCode } : {}),
+    accessToken: params.accessToken,
+    actionLabel: 'ghi ngày BBGN-HĐ đầu tiên',
+  });
   const colMap = await ensureCustomerBbgnColumns(
     params.spreadsheetId,
     params.sheetId,
@@ -852,7 +879,19 @@ export async function deleteCustomerRowFromSheet(params: {
   sheetId: number;
   rowNumber: number;
   accessToken: string;
+  sheetTitle?: string;
+  expectedTaxCode?: string;
 }): Promise<void> {
+  if (params.sheetTitle && params.expectedTaxCode !== undefined) {
+    await assertCustomerRowTaxCodeMatches({
+      spreadsheetId: params.spreadsheetId,
+      sheetTitle: params.sheetTitle,
+      rowNumber: params.rowNumber,
+      expectedTaxCode: params.expectedTaxCode,
+      accessToken: params.accessToken,
+      actionLabel: 'xóa',
+    });
+  }
   await sheetsFetch(`${SHEETS_API_BASE}/${params.spreadsheetId}:batchUpdate`, params.accessToken, {
     method: 'POST',
     body: JSON.stringify({
@@ -6430,6 +6469,12 @@ export async function syncAllQuotesToCompactItemsSheet(params: {
     }
   }
 
+  if (quoteCount === 0 || allValues.length <= 1) {
+    throw new Error(
+      `Không có dữ liệu hạng mục hợp lệ để đồng bộ vào ${targetTitle}. Đã hủy thao tác để tránh xóa nhầm dữ liệu hiện có.`
+    );
+  }
+
   // Clear existing sheet content before writing clean compact rows
   await sheetsFetch(
     `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
@@ -6851,4 +6896,179 @@ export async function bumpSyncVersionInSheet(
   );
 
   return next;
+}
+
+/**
+ * Combined single-round-trip poller that reads `_ActiveLocks` and `_SyncVersions` via
+ * `values:batchGet`, updates/prunes this tab's lock only when needed, and returns both
+ * active lock conflicts and the remote sync version tokens.
+ */
+export async function syncLocksAndVersionsFromSheet(params: {
+  spreadsheetUrlOrId: string;
+  accessToken: string;
+  deviceId: string;
+  deviceLabel: string;
+  userEmail: string;
+  currentLock: {
+    lockKey: string;
+    tabKind: 'quotation' | 'bbgn' | 'hdn';
+    docLabel: string;
+  } | null;
+}): Promise<{ conflicts: ActiveDocLock[]; versions: SyncVersions | null }> {
+  const { spreadsheetUrlOrId, accessToken, deviceId, deviceLabel, userEmail, currentLock } = params;
+  const normLocks = ACTIVE_LOCKS_SHEET_TITLE.toLocaleLowerCase('vi');
+  const normVersions = SYNC_VERSIONS_SHEET_TITLE.toLocaleLowerCase('vi');
+
+  let metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
+  let locksTab = metadata.allTabs.find((t) => t.title.trim().toLocaleLowerCase('vi') === normLocks);
+  const versionsTab = metadata.allTabs.find(
+    (t) => t.title.trim().toLocaleLowerCase('vi') === normVersions
+  );
+
+  if (!locksTab && currentLock) {
+    try {
+      locksTab = await ensureSheetTabExists(
+        metadata.spreadsheetId,
+        accessToken,
+        ACTIVE_LOCKS_SHEET_TITLE,
+        [...metadata.allTabs],
+        20,
+        ACTIVE_LOCKS_HEADERS.length
+      );
+      invalidateSpreadsheetMetadataCache(spreadsheetUrlOrId);
+    } catch (err) {
+      if (!isSheetAlreadyExistsError(err)) throw err;
+      invalidateSpreadsheetMetadataCache(spreadsheetUrlOrId);
+      metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken, undefined, {
+        skipCache: true,
+      });
+      locksTab = metadata.allTabs.find((t) => t.title.trim().toLocaleLowerCase('vi') === normLocks);
+    }
+  }
+
+  const ranges: string[] = [];
+  let locksRangeIdx = -1;
+  let versionsRangeIdx = -1;
+  if (locksTab) {
+    locksRangeIdx = ranges.length;
+    ranges.push(formatSheetRange(locksTab.title, `A1:H${Math.max(20, locksTab.rowCount ?? 20)}`));
+  }
+  if (versionsTab) {
+    versionsRangeIdx = ranges.length;
+    ranges.push(formatSheetRange(versionsTab.title, 'A1:E2'));
+  }
+
+  if (ranges.length === 0) {
+    return { conflicts: [], versions: null };
+  }
+
+  const query = ranges.map((r) => `ranges=${encodeURIComponent(r)}`).join('&');
+  const batchRes = await sheetsFetch<{ valueRanges?: Array<{ values?: string[][] }> }>(
+    `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values:batchGet?${query}`,
+    accessToken
+  );
+  const valueRanges = batchRes.valueRanges ?? [];
+
+  let versions: SyncVersions | null = null;
+  if (versionsRangeIdx >= 0) {
+    const row = valueRanges[versionsRangeIdx]?.values?.[1];
+    versions = row
+      ? parseSyncVersionsRow(row)
+      : {
+          ordersVersion: '',
+          customersVersion: '',
+          configVersion: '',
+          updatedBy: '',
+          updatedAt: '',
+        };
+  }
+
+  if (!locksTab || locksRangeIdx < 0) {
+    return { conflicts: [], versions };
+  }
+
+  const existingRows = valueRanges[locksRangeIdx]?.values ?? [];
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const expiresIso = new Date(nowMs + ACTIVE_LOCK_TTL_MS).toISOString();
+
+  const activeOthers: ActiveDocLock[] = [];
+  let hadExpiredOrOwn = false;
+
+  for (let i = 1; i < existingRows.length; i++) {
+    const parsed = parseActiveLockRow(existingRows[i] ?? []);
+    if (!parsed) continue;
+    const expMs = Date.parse(parsed.expiresAt);
+    if (!Number.isFinite(expMs) || expMs <= nowMs) {
+      hadExpiredOrOwn = true;
+      continue;
+    }
+    if (parsed.deviceId === deviceId) {
+      hadExpiredOrOwn = true;
+      continue;
+    }
+    activeOthers.push(parsed);
+  }
+
+  const conflicts = currentLock
+    ? activeOthers.filter((l) => lockKeysIntersect(l.lockKey, currentLock.lockKey))
+    : [];
+
+  if (currentLock || hadExpiredOrOwn) {
+    const nextRows: string[][] = [
+      [...ACTIVE_LOCKS_HEADERS],
+      ...activeOthers.map((l) => [
+        l.lockKey,
+        l.tabKind,
+        l.docLabel,
+        l.userEmail,
+        l.deviceId,
+        l.deviceLabel,
+        l.updatedAt,
+        l.expiresAt,
+      ]),
+    ];
+    if (currentLock) {
+      nextRows.push([
+        currentLock.lockKey,
+        currentLock.tabKind,
+        currentLock.docLabel,
+        userEmail,
+        deviceId,
+        deviceLabel,
+        nowIso,
+        expiresIso,
+      ]);
+    }
+    const clearDownTo = Math.max(nextRows.length, existingRows.length);
+    const paddedRows = [...nextRows];
+    while (paddedRows.length < clearDownTo) {
+      paddedRows.push(['', '', '', '', '', '', '', '']);
+    }
+    if (
+      paddedRows.length > (locksTab.rowCount ?? 0) ||
+      (locksTab.columnCount ?? 0) < ACTIVE_LOCKS_HEADERS.length
+    ) {
+      await resizeSheetGrid(
+        metadata.spreadsheetId,
+        locksTab.sheetId,
+        Math.max(paddedRows.length, 20),
+        Math.max(ACTIVE_LOCKS_HEADERS.length, locksTab.columnCount ?? ACTIVE_LOCKS_HEADERS.length),
+        accessToken
+      );
+    }
+    const writeRange = formatSheetRange(locksTab.title, `A1:H${paddedRows.length}`);
+    await sheetsFetch(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+        writeRange
+      )}?valueInputOption=RAW`,
+      accessToken,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ values: paddedRows }),
+      }
+    );
+  }
+
+  return { conflicts, versions };
 }

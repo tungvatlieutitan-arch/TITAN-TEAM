@@ -71,9 +71,20 @@ function createGoogleProvider(loginHint?: string): GoogleAuthProvider {
   return nextProvider;
 }
 
+function purgeLegacyLocalStorageTokens(): void {
+  try {
+    window.localStorage.removeItem(ACCESS_TOKEN_STORAGE_KEY);
+    window.localStorage.removeItem(ACCESS_TOKEN_EXPIRES_KEY);
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
 function readStoredAccessToken(): string | null {
   try {
-    return window.localStorage.getItem(ACCESS_TOKEN_STORAGE_KEY) || null;
+    const token = window.sessionStorage.getItem(ACCESS_TOKEN_STORAGE_KEY) || null;
+    if (!token) purgeLegacyLocalStorageTokens();
+    return token;
   } catch {
     return null;
   }
@@ -81,7 +92,7 @@ function readStoredAccessToken(): string | null {
 
 function readStoredTokenExpiry(): number | null {
   try {
-    const raw = window.localStorage.getItem(ACCESS_TOKEN_EXPIRES_KEY);
+    const raw = window.sessionStorage.getItem(ACCESS_TOKEN_EXPIRES_KEY);
     if (!raw) return null;
     const parsed = Number.parseInt(raw, 10);
     return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
@@ -93,17 +104,20 @@ function readStoredTokenExpiry(): number | null {
 function saveStoredAccessToken(token: string | null, expiresAt?: number | null): void {
   try {
     if (token) {
-      window.localStorage.setItem(ACCESS_TOKEN_STORAGE_KEY, token);
+      window.sessionStorage.setItem(ACCESS_TOKEN_STORAGE_KEY, token);
       if (expiresAt && Number.isFinite(expiresAt)) {
-        window.localStorage.setItem(ACCESS_TOKEN_EXPIRES_KEY, String(Math.round(expiresAt)));
+        window.sessionStorage.setItem(ACCESS_TOKEN_EXPIRES_KEY, String(Math.round(expiresAt)));
+      } else {
+        window.sessionStorage.removeItem(ACCESS_TOKEN_EXPIRES_KEY);
       }
     } else {
-      window.localStorage.removeItem(ACCESS_TOKEN_STORAGE_KEY);
-      window.localStorage.removeItem(ACCESS_TOKEN_EXPIRES_KEY);
+      window.sessionStorage.removeItem(ACCESS_TOKEN_STORAGE_KEY);
+      window.sessionStorage.removeItem(ACCESS_TOKEN_EXPIRES_KEY);
     }
   } catch {
     // Ignore storage quota / privacy mode errors
   }
+  purgeLegacyLocalStorageTokens();
 }
 
 let isSigningIn = false;

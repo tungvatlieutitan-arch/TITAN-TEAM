@@ -304,58 +304,22 @@ function tryPruneStorageArrayKey(key: string, maxCount: number): boolean {
 }
 
 const QUOTA_FALLBACK_LIMITS = [30, 15, 5] as const;
-const QUEUE_WARN_SIZE_CHARS = 1_800_000;
-const warnedLargeQueueKeys = new Set<string>();
 
-function saveQueueWithQuotaGuard(key: string, items: unknown[], label: string): boolean {
-  let serialized = '';
+function removeLegacyLocalStorageKey(key: string): void {
   try {
-    serialized = JSON.stringify(items);
+    window.localStorage.removeItem(key);
   } catch {
-    emitStorageQuotaEvent({
-      kind: 'failed',
-      message: `Không thể đóng gói hàng chờ ${label} để lưu trên trình duyệt.`,
-    });
-    return false;
+    // Ignore storage removal errors
   }
+}
 
-  try {
-    window.localStorage.setItem(key, serialized);
-    if (serialized.length >= QUEUE_WARN_SIZE_CHARS && !warnedLargeQueueKeys.has(key)) {
-      warnedLargeQueueKeys.add(key);
-      emitStorageQuotaEvent({
-        kind: 'pruned',
-        message: `Hàng chờ ${label} đang chiếm khá nhiều dung lượng trình duyệt (~${(serialized.length / 1_000_000).toFixed(1)} MB). Vui lòng lưu lên Google Sheet và bớt các bản chờ cũ để tránh đầy bộ nhớ.`,
-      });
-    } else if (serialized.length < QUEUE_WARN_SIZE_CHARS * 0.8) {
-      warnedLargeQueueKeys.delete(key);
+function persistCollectionToIdbOnly<T>(idbKey: string, legacyKey: string, value: T): boolean {
+  void idbSet(idbKey, value).then((ok) => {
+    if (ok) {
+      removeLegacyLocalStorageKey(legacyKey);
     }
-    return true;
-  } catch {
-    // Only prune cached histories — NEVER delete queued drafts!
-    for (const limit of QUOTA_FALLBACK_LIMITS) {
-      const prunedQuotes = tryPruneStorageArrayKey(ARCHIVED_QUOTES_KEY, limit);
-      const prunedBbgns = tryPruneStorageArrayKey(BBGN_HISTORY_STORAGE_KEY, limit);
-      const prunedHdns = tryPruneStorageArrayKey(HDN_HISTORY_STORAGE_KEY, limit);
-      if (prunedQuotes || prunedBbgns || prunedHdns) {
-        try {
-          window.localStorage.setItem(key, serialized);
-          emitStorageQuotaEvent({
-            kind: 'pruned',
-            message: `Bộ nhớ trình duyệt gần đầy, hệ thống đã tự thu gọn bộ nhớ đệm lịch sử để giữ an toàn cho hàng chờ ${label}. Dữ liệu gốc trên Google Sheets vẫn nguyên vẹn.`,
-          });
-          return true;
-        } catch {
-          // Continue pruning cache keys
-        }
-      }
-    }
-    emitStorageQuotaEvent({
-      kind: 'failed',
-      message: `Bộ nhớ trình duyệt đã đầy (~5 MB), không thể lưu hàng chờ ${label} mới nhất trên máy này. Vui lòng lưu ngay các bản quan trọng lên Google Sheet hoặc xóa bớt bản chờ cũ.`,
-    });
-    return false;
-  }
+  });
+  return true;
 }
 
 export interface SellerImagesCache {
@@ -783,11 +747,19 @@ export function loadQuotationQueueFromStorage(): import('../types/business').Que
   }
 }
 
+export async function loadQuotationQueueFromIdb(): Promise<
+  import('../types/business').QueuedQuotation[] | null
+> {
+  const cached = await idbGet<import('../types/business').QueuedQuotation[]>(
+    IDB_KEYS.quotationQueue
+  );
+  return Array.isArray(cached) ? cached : null;
+}
+
 export function saveQuotationQueueToStorage(
   items: import('../types/business').QueuedQuotation[]
 ): boolean {
-  void idbSet(IDB_KEYS.quotationQueue, items);
-  return saveQueueWithQuotaGuard(QUOTATION_QUEUE_KEY, items, 'Báo giá');
+  return persistCollectionToIdbOnly(IDB_KEYS.quotationQueue, QUOTATION_QUEUE_KEY, items);
 }
 
 const ACTIVE_QUOTE_DRAFT_KEY = 'alu_active_quote_draft_v1';
@@ -978,6 +950,11 @@ export function loadArchivedQuotesFromStorage(): ArchivedQuotation[] {
   }
 }
 
+export async function loadArchivedQuotesFromIdb(): Promise<ArchivedQuotation[] | null> {
+  const cached = await idbGet<ArchivedQuotation[]>(IDB_KEYS.archivedQuotes);
+  return Array.isArray(cached) ? cached : null;
+}
+
 export function saveArchivedQuotesToStorage(
   quotes: ArchivedQuotation[],
   maxCount: number = MAX_LOCAL_ARCHIVED_QUOTES
@@ -988,38 +965,11 @@ export function saveArchivedQuotesToStorage(
     if (cmpDate !== 0) return cmpDate;
     return (b.updatedAt || '').localeCompare(a.updatedAt || '');
   });
-  void idbSet(IDB_KEYS.archivedQuotes, sorted.slice(0, Math.max(maxCount, 100)));
-
-  const attemptLimits = [
-    maxCount,
-    ...QUOTA_FALLBACK_LIMITS.filter((limit) => limit < maxCount),
-  ];
-
-  for (let i = 0; i < attemptLimits.length; i++) {
-    const limit = attemptLimits[i]!;
-    try {
-      window.localStorage.setItem(
-        ARCHIVED_QUOTES_KEY,
-        JSON.stringify(sorted.slice(0, limit))
-      );
-      if (i > 0) {
-        emitStorageQuotaEvent({
-          kind: 'pruned',
-          message: `Bộ nhớ trình duyệt gần đầy, hệ thống đã tự giảm bộ nhớ đệm Báo giá xuống ${limit} bản gần nhất. Dữ liệu gốc trên Google Sheets vẫn an toàn.`,
-        });
-      }
-      return true;
-    } catch {
-      // Try smaller cache limit
-    }
-  }
-
-  emitStorageQuotaEvent({
-    kind: 'failed',
-    message:
-      'Bộ nhớ trình duyệt đã đầy (~5 MB), không thể lưu thêm bộ nhớ đệm Báo giá trên máy này. Hãy nén nhỏ ảnh logo/mộc nếu cần; dữ liệu gốc trên Google Sheets vẫn an toàn.',
-  });
-  return false;
+  return persistCollectionToIdbOnly(
+    IDB_KEYS.archivedQuotes,
+    ARCHIVED_QUOTES_KEY,
+    sorted.slice(0, Math.max(maxCount, 100))
+  );
 }
 
 const SYSTEM_CONFIG_SHEET_URL_KEY = 'alu_system_config_sheet_url_v1';
@@ -1279,11 +1229,17 @@ export function loadBbgnQueueFromStorage(): import('../types/business').QueuedBb
   }
 }
 
+export async function loadBbgnQueueFromIdb(): Promise<
+  import('../types/business').QueuedBbgn[] | null
+> {
+  const cached = await idbGet<import('../types/business').QueuedBbgn[]>(IDB_KEYS.bbgnQueue);
+  return Array.isArray(cached) ? cached : null;
+}
+
 export function saveBbgnQueueToStorage(
   items: import('../types/business').QueuedBbgn[]
 ): boolean {
-  void idbSet(IDB_KEYS.bbgnQueue, items);
-  return saveQueueWithQuotaGuard(BBGN_QUEUE_STORAGE_KEY, items, 'BBGN');
+  return persistCollectionToIdbOnly(IDB_KEYS.bbgnQueue, BBGN_QUEUE_STORAGE_KEY, items);
 }
 
 export function loadArchivedBbgnsFromStorage(): import('../types/business').ArchivedBbgn[] {
@@ -1301,6 +1257,13 @@ export function loadArchivedBbgnsFromStorage(): import('../types/business').Arch
   }
 }
 
+export async function loadArchivedBbgnsFromIdb(): Promise<
+  import('../types/business').ArchivedBbgn[] | null
+> {
+  const cached = await idbGet<import('../types/business').ArchivedBbgn[]>(IDB_KEYS.bbgnHistory);
+  return Array.isArray(cached) ? cached : null;
+}
+
 export function saveArchivedBbgnsToStorage(
   records: import('../types/business').ArchivedBbgn[],
   maxCount: number = MAX_LOCAL_ARCHIVED_BBGNS
@@ -1310,38 +1273,11 @@ export function saveArchivedBbgnsToStorage(
     if (cmpDate !== 0) return cmpDate;
     return (b.updatedAt || '').localeCompare(a.updatedAt || '');
   });
-  void idbSet(IDB_KEYS.bbgnHistory, sorted.slice(0, Math.max(maxCount, 150)));
-
-  const attemptLimits = [
-    maxCount,
-    ...QUOTA_FALLBACK_LIMITS.filter((limit) => limit < maxCount),
-  ];
-
-  for (let i = 0; i < attemptLimits.length; i++) {
-    const limit = attemptLimits[i]!;
-    try {
-      window.localStorage.setItem(
-        BBGN_HISTORY_STORAGE_KEY,
-        JSON.stringify(sorted.slice(0, limit))
-      );
-      if (i > 0) {
-        emitStorageQuotaEvent({
-          kind: 'pruned',
-          message: `Bộ nhớ trình duyệt gần đầy, hệ thống đã tự giảm bộ nhớ đệm BBGN xuống ${limit} bản gần nhất. Dữ liệu gốc trên Google Sheets vẫn an toàn.`,
-        });
-      }
-      return true;
-    } catch {
-      // Try smaller cache limit
-    }
-  }
-
-  emitStorageQuotaEvent({
-    kind: 'failed',
-    message:
-      'Bộ nhớ trình duyệt đã đầy (~5 MB), không thể lưu thêm bộ nhớ đệm BBGN trên máy này. Hãy nén nhỏ ảnh logo/mộc nếu cần; dữ liệu gốc trên Google Sheets vẫn an toàn.',
-  });
-  return false;
+  return persistCollectionToIdbOnly(
+    IDB_KEYS.bbgnHistory,
+    BBGN_HISTORY_STORAGE_KEY,
+    sorted.slice(0, Math.max(maxCount, 150))
+  );
 }
 
 export function encodeBbgnDeliveryInfo(location: string, contact: string): string {
@@ -1460,13 +1396,25 @@ export function loadHdnQueueFromStorage(): import('../types/business').QueuedHdn
   }
 }
 
+export async function loadHdnQueueFromIdb(): Promise<
+  import('../types/business').QueuedHdn[] | null
+> {
+  const cached = await idbGet<import('../types/business').QueuedHdn[]>(IDB_KEYS.hdnQueue);
+  if (!Array.isArray(cached)) return null;
+  return cached
+    .filter((x) => x && typeof x === 'object' && x.id && x.draft && Array.isArray(x.draft.items))
+    .map((x) => ({
+      ...x,
+      draft: hydrateHdnDraftFromStorage(x.draft),
+    }));
+}
+
 export function saveHdnQueueToStorage(items: import('../types/business').QueuedHdn[]): boolean {
   const deduped = items.map((entry) => ({
     ...entry,
     draft: dedupeHdnDraftForStorage(entry.draft),
   }));
-  void idbSet(IDB_KEYS.hdnQueue, deduped);
-  return saveQueueWithQuotaGuard(HDN_QUEUE_STORAGE_KEY, deduped, 'HĐN');
+  return persistCollectionToIdbOnly(IDB_KEYS.hdnQueue, HDN_QUEUE_STORAGE_KEY, deduped);
 }
 
 export function loadArchivedHdnsFromStorage(): import('../types/business').ArchivedHdn[] {
@@ -1490,6 +1438,21 @@ export function loadArchivedHdnsFromStorage(): import('../types/business').Archi
   }
 }
 
+export async function loadArchivedHdnsFromIdb(): Promise<
+  import('../types/business').ArchivedHdn[] | null
+> {
+  const cached = await idbGet<import('../types/business').ArchivedHdn[]>(IDB_KEYS.hdnHistory);
+  if (!Array.isArray(cached)) return null;
+  return cached.map((rec) =>
+    rec.draft
+      ? {
+          ...rec,
+          draft: hydrateHdnDraftFromStorage(rec.draft),
+        }
+      : rec
+  );
+}
+
 export function saveArchivedHdnsToStorage(
   records: import('../types/business').ArchivedHdn[],
   maxCount: number = MAX_LOCAL_ARCHIVED_HDNS
@@ -1508,33 +1471,9 @@ export function saveArchivedHdnsToStorage(
           }
         : rec
     );
-  void idbSet(IDB_KEYS.hdnHistory, sorted.slice(0, Math.max(maxCount, 150)));
-
-  const attemptLimits = [
-    maxCount,
-    ...QUOTA_FALLBACK_LIMITS.filter((limit) => limit < maxCount),
-  ];
-
-  for (let i = 0; i < attemptLimits.length; i++) {
-    const limit = attemptLimits[i]!;
-    try {
-      window.localStorage.setItem(HDN_HISTORY_STORAGE_KEY, JSON.stringify(sorted.slice(0, limit)));
-      if (i > 0) {
-        emitStorageQuotaEvent({
-          kind: 'pruned',
-          message: `Bộ nhớ trình duyệt gần đầy, hệ thống đã tự giảm bộ nhớ đệm HĐN xuống ${limit} bản gần nhất. Dữ liệu gốc trên Google Sheets vẫn an toàn.`,
-        });
-      }
-      return true;
-    } catch {
-      // Try smaller limit
-    }
-  }
-
-  emitStorageQuotaEvent({
-    kind: 'failed',
-    message:
-      'Bộ nhớ trình duyệt đã đầy (~5 MB), không thể lưu thêm bộ nhớ đệm HĐN trên máy này. Dữ liệu gốc trên Google Sheets vẫn an toàn.',
-  });
-  return false;
+  return persistCollectionToIdbOnly(
+    IDB_KEYS.hdnHistory,
+    HDN_HISTORY_STORAGE_KEY,
+    sorted.slice(0, Math.max(maxCount, 150))
+  );
 }
