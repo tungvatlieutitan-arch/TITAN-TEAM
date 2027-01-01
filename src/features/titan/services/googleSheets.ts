@@ -6527,9 +6527,29 @@ function parseActiveLockRow(row: string[]): ActiveDocLock | null {
   };
 }
 
+function lockKeysIntersect(a: string, b: string): boolean {
+  const aTokens = a
+    .split(';;')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (aTokens.length === 0) return false;
+  const bSet = new Set(
+    b
+      .split(';;')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+  return aTokens.some((token) => bSet.has(token));
+}
+
+function isSheetAlreadyExistsError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /already exists|đã tồn tại/i.test(msg);
+}
+
 /**
  * Heartbeats this browser tab's lock inside `_ActiveLocks` (auto-creating the tab if needed),
- * prunes expired locks, and returns any OTHER active device/tab locks matching `lockKey`.
+ * prunes expired locks, and returns any OTHER active device/tab locks sharing any lock key.
  */
 export async function syncActiveDocLock(params: {
   spreadsheetUrlOrId: string;
@@ -6544,21 +6564,32 @@ export async function syncActiveDocLock(params: {
   } | null;
 }): Promise<{ conflicts: ActiveDocLock[] }> {
   const { spreadsheetUrlOrId, accessToken, deviceId, deviceLabel, userEmail, currentLock } = params;
-  const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
-  const allTabs = [...metadata.allTabs];
   const normTarget = ACTIVE_LOCKS_SHEET_TITLE.toLocaleLowerCase('vi');
-  let tab = allTabs.find((t) => t.title.trim().toLocaleLowerCase('vi') === normTarget);
+
+  let metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
+  let tab = metadata.allTabs.find((t) => t.title.trim().toLocaleLowerCase('vi') === normTarget);
 
   if (!tab) {
     if (!currentLock) return { conflicts: [] };
-    tab = await ensureSheetTabExists(
-      metadata.spreadsheetId,
-      accessToken,
-      ACTIVE_LOCKS_SHEET_TITLE,
-      allTabs,
-      20,
-      ACTIVE_LOCKS_HEADERS.length
-    );
+    try {
+      tab = await ensureSheetTabExists(
+        metadata.spreadsheetId,
+        accessToken,
+        ACTIVE_LOCKS_SHEET_TITLE,
+        [...metadata.allTabs],
+        20,
+        ACTIVE_LOCKS_HEADERS.length
+      );
+      invalidateSpreadsheetMetadataCache(spreadsheetUrlOrId);
+    } catch (err) {
+      if (!isSheetAlreadyExistsError(err)) throw err;
+      invalidateSpreadsheetMetadataCache(spreadsheetUrlOrId);
+      metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken, undefined, {
+        skipCache: true,
+      });
+      tab = metadata.allTabs.find((t) => t.title.trim().toLocaleLowerCase('vi') === normTarget);
+      if (!tab) return { conflicts: [] };
+    }
   }
 
   const readRange = formatSheetRange(tab.title, `A1:H${Math.max(20, tab.rowCount ?? 20)}`);
@@ -6590,7 +6621,7 @@ export async function syncActiveDocLock(params: {
   }
 
   const conflicts = currentLock
-    ? activeOthers.filter((l) => l.lockKey === currentLock.lockKey)
+    ? activeOthers.filter((l) => lockKeysIntersect(l.lockKey, currentLock.lockKey))
     : [];
 
   // Only write when holding a lock or cleaning up expired/previous own lock rows
@@ -6671,4 +6702,153 @@ export async function releaseActiveDocLock(params: {
   } catch {
     // Non-fatal: lock expires automatically after ACTIVE_LOCK_TTL_MS
   }
+}
+
+export const SYNC_VERSIONS_SHEET_TITLE = '_SyncVersions';
+export const SYNC_VERSIONS_HEADERS = [
+  'orders_version',
+  'customers_version',
+  'config_version',
+  'updated_by',
+  'updated_at',
+] as const;
+
+export type SyncVersionSection = 'orders' | 'customers' | 'config';
+
+export interface SyncVersions {
+  ordersVersion: string;
+  customersVersion: string;
+  configVersion: string;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+function parseSyncVersionsRow(row: string[]): SyncVersions {
+  return {
+    ordersVersion: (row[0] ?? '').trim(),
+    customersVersion: (row[1] ?? '').trim(),
+    configVersion: (row[2] ?? '').trim(),
+    updatedBy: (row[3] ?? '').trim(),
+    updatedAt: (row[4] ?? '').trim(),
+  };
+}
+
+/**
+ * Lightweight single-row read of `_SyncVersions!A1:E2` to detect changes made on other machines.
+ */
+export async function readSyncVersionsFromSheet(
+  spreadsheetUrlOrId: string,
+  accessToken: string
+): Promise<SyncVersions | null> {
+  const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
+  const normTarget = SYNC_VERSIONS_SHEET_TITLE.toLocaleLowerCase('vi');
+  const tab = metadata.allTabs.find((t) => t.title.trim().toLocaleLowerCase('vi') === normTarget);
+  if (!tab) return null;
+
+  const range = formatSheetRange(tab.title, 'A1:E2');
+  const res = await sheetsFetch<{ values?: string[][] }>(
+    `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(range)}`,
+    accessToken
+  );
+  const row = res.values?.[1];
+  if (!row) {
+    return {
+      ordersVersion: '',
+      customersVersion: '',
+      configVersion: '',
+      updatedBy: '',
+      updatedAt: '',
+    };
+  }
+  return parseSyncVersionsRow(row);
+}
+
+/**
+ * Bumps one section token inside `_SyncVersions!A1:E2` (auto-creating the tab if missing).
+ */
+export async function bumpSyncVersionInSheet(
+  spreadsheetUrlOrId: string,
+  accessToken: string,
+  section: SyncVersionSection,
+  updatedBy: string
+): Promise<SyncVersions> {
+  const normTarget = SYNC_VERSIONS_SHEET_TITLE.toLocaleLowerCase('vi');
+  let metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
+  let tab = metadata.allTabs.find((t) => t.title.trim().toLocaleLowerCase('vi') === normTarget);
+
+  if (!tab) {
+    try {
+      tab = await ensureSheetTabExists(
+        metadata.spreadsheetId,
+        accessToken,
+        SYNC_VERSIONS_SHEET_TITLE,
+        [...metadata.allTabs],
+        10,
+        SYNC_VERSIONS_HEADERS.length
+      );
+      invalidateSpreadsheetMetadataCache(spreadsheetUrlOrId);
+    } catch (err) {
+      if (!isSheetAlreadyExistsError(err)) throw err;
+      invalidateSpreadsheetMetadataCache(spreadsheetUrlOrId);
+      metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken, undefined, {
+        skipCache: true,
+      });
+      tab = metadata.allTabs.find((t) => t.title.trim().toLocaleLowerCase('vi') === normTarget);
+      if (!tab) throw err;
+    }
+  }
+
+  const range = formatSheetRange(tab.title, 'A1:E2');
+  let current: SyncVersions = {
+    ordersVersion: '',
+    customersVersion: '',
+    configVersion: '',
+    updatedBy: '',
+    updatedAt: '',
+  };
+  try {
+    const readRes = await sheetsFetch<{ values?: string[][] }>(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(range)}`,
+      accessToken
+    );
+    if (readRes.values?.[1]) {
+      current = parseSyncVersionsRow(readRes.values[1]);
+    }
+  } catch {
+    // Proceed with fresh tokens if empty
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextToken = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const next: SyncVersions = {
+    ordersVersion: section === 'orders' ? nextToken : current.ordersVersion,
+    customersVersion: section === 'customers' ? nextToken : current.customersVersion,
+    configVersion: section === 'config' ? nextToken : current.configVersion,
+    updatedBy: updatedBy || '',
+    updatedAt: nowIso,
+  };
+
+  await sheetsFetch(
+    `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+      range
+    )}?valueInputOption=RAW`,
+    accessToken,
+    {
+      method: 'PUT',
+      body: JSON.stringify({
+        values: [
+          [...SYNC_VERSIONS_HEADERS],
+          [
+            next.ordersVersion,
+            next.customersVersion,
+            next.configVersion,
+            next.updatedBy,
+            next.updatedAt,
+          ],
+        ],
+      }),
+    }
+  );
+
+  return next;
 }

@@ -78,6 +78,8 @@ import {
   invalidateSpreadsheetMetadataCache,
   isDsDonHangTab,
   isDsHangMucTab,
+  bumpSyncVersionInSheet,
+  readSyncVersionsFromSheet,
   releaseActiveDocLock,
   saveSystemConfigToSheet,
   setCustomerFirstBbgnDateIfEmpty,
@@ -87,6 +89,8 @@ import {
   sortUnifiedTabsInSpreadsheet,
   syncActiveDocLock,
   syncAllQuotesToCompactItemsSheet,
+  type SyncVersionSection,
+  type SyncVersions,
   updateCustomerRowInSheet,
   upsertArchivedQuoteToSheet,
   upsertBbgnToStoreSheet,
@@ -390,6 +394,12 @@ const QUEUE_STORAGE_FULL_WARNING =
 
 function isPlaceholderCustomerQuoteNumber(quoteNumber: string): boolean {
   return /^KHACHHANG-\d{6}-\d+/i.test(quoteNumber.trim());
+}
+
+function isPlaceholderLockName(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  return /(?:^|[_-])KHACHHANG(?:$|[_-])/i.test(trimmed);
 }
 
 function isDraftMeaningful(draft: QuotationDraft): boolean {
@@ -1106,10 +1116,11 @@ export default function App() {
     if (activeTab === 'quotation') {
       const num = quoteDraft.quoteNumber.trim();
       const date = (quoteDraft.quoteDate || '').trim();
-      if (!num) return null;
+      if (!num || isPlaceholderLockName(num)) return null;
       const rawLabel = num.replace(/^BG_/i, '');
+      const normNum = num.toLocaleUpperCase('vi');
       return {
-        lockKey: `bg|${date}||${num.toLocaleUpperCase('vi')}`,
+        lockKey: `bg|${date}||${normNum};;bg-num|${normNum}`,
         tabKind: 'quotation',
         docLabel: `BG_${rawLabel}`,
       };
@@ -1117,10 +1128,11 @@ export default function App() {
     if (activeTab === 'bbgn') {
       const num = bbgnDraft.bbgnNumber.trim();
       const date = (bbgnDraft.bbgnDate || '').trim();
-      if (!num) return null;
+      if (!num || isPlaceholderLockName(num)) return null;
       const rawLabel = num.replace(/^BBGN_/i, '');
+      const normNum = num.toLocaleUpperCase('vi');
       return {
-        lockKey: `bbgn|${date}||${num.toLocaleUpperCase('vi')}`,
+        lockKey: `bbgn|${date}||${normNum};;bbgn-num|${normNum}`,
         tabKind: 'bbgn',
         docLabel: `BBGN_${rawLabel}`,
       };
@@ -1128,13 +1140,43 @@ export default function App() {
     if (activeTab === 'hdn') {
       const num = hdnDraft.invoiceNumber.trim();
       const serial = (hdnDraft.serial || '').trim();
-      if (!num) return null;
-      const combined = serial ? `${serial}-${num}` : num;
-      const rawLabel = combined.replace(/^H[ĐD]N_/i, '');
+      const primarySource = hdnDraft.sourceQuotes?.[0];
+      const srcNum = (hdnDraft.sourceQuoteNumber || primarySource?.sourceQuoteNumber || '').trim();
+      const srcKey = (hdnDraft.sourceQuoteKey || primarySource?.sourceQuoteKey || '').trim();
+      const srcArchId = (hdnDraft.sourceArchivedId || primarySource?.sourceArchivedId || '')
+        .trim()
+        .replace(/^lookup-/i, '');
+
+      const keys = new Set<string>();
+      if (num && !isPlaceholderLockName(num)) {
+        keys.add(`hdn|${serial.toLocaleUpperCase('vi')}||${num.toLocaleUpperCase('vi')}`);
+        keys.add(`hdn-num|${num.toLocaleUpperCase('vi')}`);
+      }
+      if (srcNum && !isPlaceholderLockName(srcNum)) {
+        keys.add(`hdn-qnum|${srcNum.replace(/^BG_/i, '').toLocaleUpperCase('vi')}`);
+      }
+      if (srcKey && !isPlaceholderLockName(srcKey)) {
+        keys.add(`hdn-qkey|${srcKey.toLocaleUpperCase('vi')}`);
+      }
+      if (srcArchId && !isPlaceholderLockName(srcArchId)) {
+        keys.add(`hdn-id|${srcArchId.toLocaleUpperCase('vi')}`);
+      }
+      if (keys.size === 0) return null;
+
+      let docLabel = 'HĐN';
+      if (num && !isPlaceholderLockName(num)) {
+        const combined = serial ? `${serial}-${num}` : num;
+        docLabel = `HĐN_${combined.replace(/^H[ĐD]N_/i, '')}`;
+      } else {
+        const displaySrc = (srcNum || srcKey || srcArchId)
+          .replace(/^H[ĐD]N_/i, '')
+          .replace(/^BG_/i, '');
+        docLabel = `HĐN_${displaySrc} (Chưa cấp số)`;
+      }
       return {
-        lockKey: `hdn|${serial.toLocaleUpperCase('vi')}||${num.toLocaleUpperCase('vi')}`,
+        lockKey: [...keys].join(';;'),
         tabKind: 'hdn',
-        docLabel: `HĐN_${rawLabel}`,
+        docLabel,
       };
     }
     return null;
@@ -1144,6 +1186,10 @@ export default function App() {
     bbgnDraft.bbgnNumber,
     hdnDraft.invoiceNumber,
     hdnDraft.serial,
+    hdnDraft.sourceArchivedId,
+    hdnDraft.sourceQuoteKey,
+    hdnDraft.sourceQuoteNumber,
+    hdnDraft.sourceQuotes,
     quoteDraft.quoteDate,
     quoteDraft.quoteNumber,
   ]);
@@ -1186,7 +1232,7 @@ export default function App() {
     };
 
     void runHeartbeat();
-    const timer = currentLock ? window.setInterval(() => void runHeartbeat(), 25_000) : null;
+    const timer = currentLock ? window.setInterval(() => void runHeartbeat(), 20_000) : null;
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
@@ -1211,6 +1257,29 @@ export default function App() {
       window.removeEventListener('pagehide', handlePageHide);
     };
   }, [accessToken, lockDocLabel, lockKeyStr, lockKindVal, lockSheetUrl, lockUserEmail]);
+
+  const lastSeenSyncVersionsRef = useRef<SyncVersions | null>(null);
+  const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
+
+  const notifyRemoteSync = useCallback(
+    (section: SyncVersionSection) => {
+      const senderId = tabPresenceRef.current?.deviceId || '';
+      try {
+        broadcastChannelRef.current?.postMessage({ section, senderId, ts: Date.now() });
+      } catch {
+        // Ignore BroadcastChannel errors
+      }
+      if (!accessToken || !lockSheetUrl) return;
+      void bumpSyncVersionInSheet(lockSheetUrl, accessToken, section, lockUserEmail)
+        .then((nextVersions) => {
+          lastSeenSyncVersionsRef.current = nextVersions;
+        })
+        .catch(() => {
+          // Non-fatal: version bump must never block saving documents
+        });
+    },
+    [accessToken, lockSheetUrl, lockUserEmail]
+  );
 
   const pushSystemConfigToSheet = useCallback(
     async (urlOverride?: string, tokenOverride?: string): Promise<boolean> => {
@@ -1257,6 +1326,9 @@ export default function App() {
             ? 'Cấu hình trên Google Sheet mới hơn từ máy khác nên đã giữ nguyên cấu hình mới đó (chỉ gộp bộ đếm STT). Hãy bấm Đồng bộ cấu hình để tải bản mới nhất.'
             : null
         );
+        if (!res.skippedStaleConfig) {
+          notifyRemoteSync('config');
+        }
         return true;
       } catch (err) {
         if (err instanceof SheetsAuthError) {
@@ -1272,7 +1344,7 @@ export default function App() {
         return false;
       }
     },
-    [accessToken, systemConfigLastSyncedAt, systemConfigSheetUrl]
+    [accessToken, notifyRemoteSync, systemConfigLastSyncedAt, systemConfigSheetUrl]
   );
 
   const pushAppConfigToSheet = useCallback(
@@ -2611,6 +2683,104 @@ export default function App() {
     }
   }, [accessToken, systemConfigSheetUrl, syncSystemConfigFromSheet]);
 
+  // Same-machine instant sync (BroadcastChannel) + lightweight cross-machine `_SyncVersions` watcher
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleSectionChanged = (section: SyncVersionSection) => {
+      if (!accessToken) return;
+      if (section === 'orders' && historyStoreSheetUrl) {
+        invalidateSpreadsheetMetadataCache(historyStoreSheetUrl);
+        void syncHistoryStoreFromSheet(historyStoreSheetUrl, accessToken, historyStoreTab);
+        if (historyLookupSheetUrl && historyLookupTab) {
+          invalidateSpreadsheetMetadataCache(historyLookupSheetUrl);
+          void syncHistoryLookupFromSheet(historyLookupSheetUrl, accessToken, historyLookupTab);
+        }
+      } else if (section === 'customers' && sheetUrl) {
+        void syncFromGoogleSheet(sheetUrl, accessToken, selectedSheetTab);
+      } else if (section === 'config' && systemConfigSheetUrl) {
+        void syncSystemConfigFromSheet(systemConfigSheetUrl, accessToken);
+      }
+    };
+
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        channel = new BroadcastChannel('titan_sync_versions_v1');
+        broadcastChannelRef.current = channel;
+        channel.onmessage = (event: MessageEvent<{ section?: SyncVersionSection; senderId?: string }>) => {
+          const data = event.data;
+          if (!data?.section) return;
+          if (data.senderId && data.senderId === tabPresenceRef.current?.deviceId) return;
+          handleSectionChanged(data.section);
+        };
+      } catch {
+        channel = null;
+      }
+    }
+
+    if (!accessToken || !lockSheetUrl) {
+      return () => {
+        channel?.close();
+        if (broadcastChannelRef.current === channel) broadcastChannelRef.current = null;
+      };
+    }
+
+    let cancelled = false;
+    const checkRemoteVersions = async () => {
+      if (document.visibilityState === 'hidden') return;
+      try {
+        const remote = await readSyncVersionsFromSheet(lockSheetUrl, accessToken);
+        if (cancelled || !remote) return;
+        const prev = lastSeenSyncVersionsRef.current;
+        lastSeenSyncVersionsRef.current = remote;
+        if (!prev) return; // Seed baseline on first read without re-downloading everything
+
+        if (remote.ordersVersion && remote.ordersVersion !== prev.ordersVersion) {
+          handleSectionChanged('orders');
+        }
+        if (remote.customersVersion && remote.customersVersion !== prev.customersVersion) {
+          handleSectionChanged('customers');
+        }
+        if (remote.configVersion && remote.configVersion !== prev.configVersion) {
+          handleSectionChanged('config');
+        }
+      } catch {
+        // Non-fatal: background version polling must never interrupt work
+      }
+    };
+
+    void checkRemoteVersions();
+    const timer = window.setInterval(() => void checkRemoteVersions(), 25_000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void checkRemoteVersions();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+      channel?.close();
+      if (broadcastChannelRef.current === channel) broadcastChannelRef.current = null;
+    };
+  }, [
+    accessToken,
+    historyLookupSheetUrl,
+    historyLookupTab,
+    historyStoreSheetUrl,
+    historyStoreTab,
+    lockSheetUrl,
+    selectedSheetTab,
+    sheetUrl,
+    syncFromGoogleSheet,
+    syncHistoryLookupFromSheet,
+    syncHistoryStoreFromSheet,
+    syncSystemConfigFromSheet,
+    systemConfigSheetUrl,
+  ]);
+
   useEffect(() => {
     if (
       !accessToken ||
@@ -3363,6 +3533,7 @@ export default function App() {
           },
         });
         await syncFromGoogleSheet(sheetUrl, accessToken, liveSheet.metadata.sheetTitle);
+        notifyRemoteSync('customers');
         return {
           status: 'updated_sheet',
           rowNumber: options.overwriteRowNumber,
@@ -3403,6 +3574,7 @@ export default function App() {
         },
       });
       await syncFromGoogleSheet(sheetUrl, accessToken, appended.metadata.sheetTitle);
+      notifyRemoteSync('customers');
       return {
         status: 'appended_sheet',
         rowNumber: appended.appendedRowNumber,
@@ -3438,6 +3610,7 @@ export default function App() {
           accessToken,
         });
         await syncFromGoogleSheet(sheetUrl, accessToken, sheetMeta.sheetTitle);
+        notifyRemoteSync('customers');
         return true;
       } catch (err) {
         if (err instanceof SheetsAuthError) {
@@ -4607,6 +4780,7 @@ export default function App() {
           };
         }
         persistLocalBbgn(syncedRecord);
+        notifyRemoteSync('orders');
 
         if (res.mode === 'updated_quote_row' && target.isSecondary) {
           const nextLookup = historyLookupQuotesRef.current.map((q) =>
@@ -5171,6 +5345,7 @@ export default function App() {
           kind: 'success',
           text: `Đã xóa BBGN "${targetRec?.bbgnNumber || ''}" khỏi Google Sheet (_TitanQuoteStore).`,
         });
+        notifyRemoteSync('orders');
       } catch (err) {
         if (err instanceof SheetsAuthError) {
           clearCachedAccessToken();
@@ -5237,6 +5412,9 @@ export default function App() {
       saveArchivedQuotesToStorage(nextPrimary, MAX_FULL_SYNC_RECORDS);
     }
 
+    if (accessToken && targetUrl) {
+      notifyRemoteSync('orders');
+    }
     setQuotationHistoryStatus({
       kind: 'success',
       text:
@@ -5329,6 +5507,7 @@ export default function App() {
           kind: 'success',
           text: `Đã xóa đợt giao BBGN "${record.bbgnNumber || ''}" trên ${target.isSecondary ? 'link phụ (_TitanQuoteStore)' : '_TitanQuoteStore'}.`,
         });
+        notifyRemoteSync('orders');
       } catch (err) {
         if (err instanceof SheetsAuthError) {
           clearCachedAccessToken();
@@ -5869,6 +6048,7 @@ export default function App() {
                 hdnDraft: quoteRes.hdnDraft,
                 rowNumber: quoteRes.rowNumber,
               }));
+              notifyRemoteSync('orders');
             }
           } catch (err) {
             if (err instanceof SheetConflictError) {
@@ -6057,6 +6237,7 @@ export default function App() {
               ? MAX_CACHED_ARCHIVED_QUOTES_WITH_SHEET
               : MAX_LOCAL_ARCHIVED_QUOTES
           );
+          notifyRemoteSync('orders');
         } catch (err) {
           if (err instanceof SheetConflictError) {
             setSheetConflictConfirm({
@@ -6474,6 +6655,9 @@ export default function App() {
           // Ignore legacy cleanup error
         }
       }
+      if (accessToken && sheetUrlToUse) {
+        notifyRemoteSync('orders');
+      }
     } else if (target) {
       const links: Array<{ id: string; rowNumber?: number; sheetUrl?: string }> = [];
       if (target.sourceQuotes && target.sourceQuotes.length > 0) {
@@ -6513,6 +6697,7 @@ export default function App() {
                 ? historyLookupTab.trim() || historyStoreTab
                 : historyStoreTab,
             });
+            notifyRemoteSync('orders');
           } catch {
             // Ignore remote clear error
           }
@@ -8315,6 +8500,9 @@ export default function App() {
               messages.push('Đã cập nhật bản đầy đủ trong Sheet Lịch sử Báo giá');
             }
           }
+          if (res.mode === 'created' || res.mode === 'updated') {
+            notifyRemoteSync('orders');
+          }
         } catch (err) {
           if (err instanceof SheetConflictError) {
             setSheetConflictConfirm({
@@ -8454,19 +8642,64 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#F6FAFB] text-[#16232E]">
-      <TopBar
-        activeTab={activeTab}
-        onSelectTab={handleSelectTab}
-        onJumpToCustomers={handleJumpToCustomers}
-        onPrimaryAction={handleTopBarAction}
-        onPrintPage={handlePrintQuotationPage}
-        onExportImage={() => void handleExportHdnImage()}
-        onPreviewHdn={() => void handlePreviewHdn()}
-        customerCount={customers.length}
-        isExportingPdf={isExportingPdf}
-        isExportingImage={isExportingImage}
-        isPreviewingHdn={isPreviewingHdn}
-      />
+      <div className="no-print sticky top-0 z-30">
+        <TopBar
+          activeTab={activeTab}
+          onSelectTab={handleSelectTab}
+          onJumpToCustomers={handleJumpToCustomers}
+          onPrimaryAction={handleTopBarAction}
+          onPrintPage={handlePrintQuotationPage}
+          onExportImage={() => void handleExportHdnImage()}
+          onPreviewHdn={() => void handlePreviewHdn()}
+          customerCount={customers.length}
+          isExportingPdf={isExportingPdf}
+          isExportingImage={isExportingImage}
+          isPreviewingHdn={isPreviewingHdn}
+        />
+
+        {activeLockConflicts.length > 0 && (
+          <div
+            role="alert"
+            className="relative z-10 border-b border-[#E5B85C] bg-[#FFF4D6] px-4 py-2.5 text-xs text-[#6E4200] shadow-sm sm:px-7"
+          >
+            <div className="mx-auto flex max-w-screen-2xl flex-wrap items-center justify-between gap-2">
+              <div className="flex items-start gap-2 font-medium">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]" aria-hidden="true" />
+                <span>
+                  Cảnh báo mở trùng đơn:{' '}
+                  {activeLockConflicts.map((c, idx) => {
+                    const prefix =
+                      c.tabKind === 'bbgn' ? 'BBGN_' : c.tabKind === 'hdn' ? 'HĐN_' : 'BG_';
+                    const rawDoc = (c.docLabel || '').trim();
+                    const displayDoc =
+                      rawDoc && /^(BG_|BBGN_|H[ĐD]N_)/i.test(rawDoc)
+                        ? rawDoc
+                        : rawDoc
+                          ? `${prefix}${rawDoc}`
+                          : prefix.slice(0, -1);
+                    const timeStr = c.updatedAt
+                      ? new Date(c.updatedAt).toLocaleTimeString('vi-VN', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          second: '2-digit',
+                        })
+                      : '';
+                    return (
+                      <span key={`${c.deviceId}-${idx}`}>
+                        {idx > 0 ? '; ' : ''}
+                        <strong>{c.userEmail || 'Máy khác'}</strong> ({c.deviceLabel || c.deviceId})
+                        {' '}đang mở <strong>{displayDoc}</strong>
+                        {timeStr ? ` (cập nhật lúc ${timeStr})` : ''}
+                      </span>
+                    );
+                  })}
+                  . Chỉ nên 1 máy bấm Lưu — nếu lưu trùng, hệ thống vẫn chặn ghi đè để bảo vệ dữ liệu.
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
 
       {storageQuotaWarning && (
         <div
@@ -8542,49 +8775,6 @@ export default function App() {
           </div>
         </div>
       ) : null}
-
-      {activeLockConflicts.length > 0 && (
-        <div
-          role="alert"
-          className="no-print border-b border-[#E8CFA0] bg-[#FEF7E6] px-4 py-2.5 text-xs text-[#6E4200] sm:px-7"
-        >
-          <div className="mx-auto flex max-w-screen-2xl flex-wrap items-center justify-between gap-2">
-            <div className="flex items-start gap-2 font-medium">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]" aria-hidden="true" />
-              <span>
-                Cảnh báo mở trùng đơn:{' '}
-                {activeLockConflicts.map((c, idx) => {
-                  const prefix =
-                    c.tabKind === 'bbgn' ? 'BBGN_' : c.tabKind === 'hdn' ? 'HĐN_' : 'BG_';
-                  const rawDoc = (c.docLabel || '').trim();
-                  const displayDoc =
-                    rawDoc && /^(BG_|BBGN_|H[ĐD]N_)/i.test(rawDoc)
-                      ? rawDoc
-                      : rawDoc
-                        ? `${prefix}${rawDoc}`
-                        : prefix.slice(0, -1);
-                  const timeStr = c.updatedAt
-                    ? new Date(c.updatedAt).toLocaleTimeString('vi-VN', {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                        second: '2-digit',
-                      })
-                    : '';
-                  return (
-                    <span key={`${c.deviceId}-${idx}`}>
-                      {idx > 0 ? '; ' : ''}
-                      <strong>{c.userEmail || 'Máy khác'}</strong> ({c.deviceLabel || c.deviceId})
-                      {' '}đang mở <strong>{displayDoc}</strong>
-                      {timeStr ? ` (cập nhật lúc ${timeStr})` : ''}
-                    </span>
-                  );
-                })}
-                . Chỉ nên 1 máy bấm Lưu — nếu lưu trùng, hệ thống vẫn chặn ghi đè để bảo vệ dữ liệu.
-              </span>
-            </div>
-          </div>
-        </div>
-      )}
 
       <main>
         {activeTab === 'settings' ? (

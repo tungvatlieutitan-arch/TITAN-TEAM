@@ -88,7 +88,7 @@ export function TopBar({
     activeTab === 'dntt';
 
   return (
-    <header className="no-print sticky top-0 z-30 border-b border-[#DCE6EA] bg-[#FFFFFF]/95 backdrop-blur-sm">
+    <header className="no-print relative z-20 border-b border-[#DCE6EA] bg-[#FFFFFF]/95 backdrop-blur-sm">
       <div className="mx-auto flex max-w-screen-2xl items-center justify-between gap-3 px-4 py-3 sm:gap-6 sm:px-7 sm:py-3.5">
         {/* Left: Dropdown Menu + Brand Wordmark */}
         <div className="flex min-w-0 items-center gap-2.5 sm:gap-3.5">
