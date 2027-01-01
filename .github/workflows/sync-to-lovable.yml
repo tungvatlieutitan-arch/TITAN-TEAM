@@ -17,12 +17,14 @@ jobs:
     steps:
       - name: Checkout TITAN-TEAM source
         uses: actions/checkout@v4
+        with:
+          path: source
 
       # SYNC TO TIEN
       - name: Checkout TIEN
         uses: actions/checkout@v4
         with:
-          repository: tungvatlieutitan-arch/TITAN-TEAM-APP-TIEN
+          repository: tungvatlieutitan-arch/tienvatlieutitan
           token: ${{ secrets.TITAN_TEAM_APP_TOKEN }}
           ref: main
           path: target-tien
@@ -30,14 +32,12 @@ jobs:
       - name: Sync to TIEN
         run: |
           rsync -a --delete \
-            --exclude='/.git/' \
-            --exclude='/.github/' \
-            --exclude='/target-tien/' \
-            --exclude='/target-danh/' \
+            --exclude='.git/' \
+            --exclude='.github/' \
             --exclude='node_modules/' \
             --exclude='dist/' \
             --exclude='.env' \
-            ./ target-tien/
+            source/ target-tien/
 
           git -C target-tien config user.name "github-actions[bot]"
           git -C target-tien config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -62,14 +62,12 @@ jobs:
       - name: Sync to DANH
         run: |
           rsync -a --delete \
-            --exclude='/.git/' \
-            --exclude='/.github/' \
-            --exclude='/target-tien/' \
-            --exclude='/target-danh/' \
+            --exclude='.git/' \
+            --exclude='.github/' \
             --exclude='node_modules/' \
             --exclude='dist/' \
             --exclude='.env' \
-            ./ target-danh/
+            source/ target-danh/
 
           git -C target-danh config user.name "github-actions[bot]"
           git -C target-danh config user.email "41898282+github-actions[bot]@users.noreply.github.com"
