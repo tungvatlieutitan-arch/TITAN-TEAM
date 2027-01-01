@@ -30,8 +30,10 @@ jobs:
       - name: Sync to TIEN
         run: |
           rsync -a --delete \
-            --exclude='.git/' \
-            --exclude='.github/' \
+            --exclude='/.git/' \
+            --exclude='/.github/' \
+            --exclude='/target-tien/' \
+            --exclude='/target-danh/' \
             --exclude='node_modules/' \
             --exclude='dist/' \
             --exclude='.env' \
@@ -48,7 +50,7 @@ jobs:
             echo "No changes to sync."
           fi
 
-      # SYNC TO DANH - REPOSITORY CONNECTED TO LOVABLE
+      # SYNC TO DANH
       - name: Checkout DANH
         uses: actions/checkout@v4
         with:
@@ -60,8 +62,10 @@ jobs:
       - name: Sync to DANH
         run: |
           rsync -a --delete \
-            --exclude='.git/' \
-            --exclude='.github/' \
+            --exclude='/.git/' \
+            --exclude='/.github/' \
+            --exclude='/target-tien/' \
+            --exclude='/target-danh/' \
             --exclude='node_modules/' \
             --exclude='dist/' \
             --exclude='.env' \
