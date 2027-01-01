@@ -89,9 +89,9 @@ export function TopBar({
 
   return (
     <header className="no-print relative z-20 border-b border-[#DCE6EA] bg-[#FFFFFF]/95 backdrop-blur-sm">
-      <div className="mx-auto flex max-w-screen-2xl items-center justify-between gap-3 px-4 py-3 sm:gap-6 sm:px-7 sm:py-3.5">
-        {/* Left: Dropdown Menu + Brand Wordmark */}
-        <div className="flex min-w-0 items-center gap-2.5 sm:gap-3.5">
+      <div className="mx-auto flex max-w-screen-2xl items-center gap-3 px-4 py-3 sm:gap-4 sm:px-7 sm:py-3.5 xl:gap-5">
+        {/* Left: Fixed-width Dropdown Menu + Brand Wordmark */}
+        <div className="flex shrink-0 items-center gap-2.5 sm:gap-3.5">
           <div ref={menuRef} className="relative shrink-0">
             <button
               type="button"
@@ -99,10 +99,10 @@ export function TopBar({
               aria-expanded={menuOpen}
               aria-label="Mở menu điều hướng"
               onClick={() => setMenuOpen((prev) => !prev)}
-              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-[#DCE6EA] bg-white px-2.5 text-sm font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F8C7D] sm:px-3"
+              className="inline-flex h-10 w-[176px] items-center gap-1.5 rounded-lg border border-[#DCE6EA] bg-white px-3 text-sm font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F8C7D]"
             >
               <Menu className="h-4 w-4 text-[#0F8C7D] shrink-0" aria-hidden="true" />
-              <span className="whitespace-nowrap">{activeLabel}</span>
+              <span className="flex-1 text-left whitespace-nowrap">{activeLabel}</span>
               <ChevronDown
                 className={`h-3.5 w-3.5 text-[#556877] transition-transform shrink-0 ${
                   menuOpen ? 'rotate-180' : ''
@@ -243,125 +243,58 @@ export function TopBar({
           <button
             type="button"
             onClick={() => onSelectTab('lookup')}
-            className="truncate text-left text-base font-bold tracking-tight text-[#16232E] whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#0F8C7D] max-[420px]:hidden sm:text-lg"
+            className="shrink-0 text-left text-base font-bold tracking-tight text-[#16232E] whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#0F8C7D] max-[420px]:hidden sm:text-lg"
           >
             Titan Team
           </button>
         </div>
 
-        {/* Center: Quick-access tabs (desktop / tablet) */}
-        <nav aria-label="Chuyển tab nhanh" className="hidden items-center gap-6 md:flex">
-          <button
-            type="button"
-            onClick={() => onSelectTab('lookup')}
-            className={`relative py-1.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#0F8C7D] ${
-              activeTab === 'lookup'
-                ? 'font-semibold text-[#0F8C7D]'
-                : 'text-[#556877] hover:text-[#16232E]'
-            }`}
-          >
-            TRA CỨU MST
-            {activeTab === 'lookup' && (
-              <span
-                className="absolute inset-x-0 -bottom-[15px] h-0.5 bg-[#0F8C7D]"
-                aria-hidden="true"
-              />
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onSelectTab('quotation')}
-            className={`relative py-1.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#0F8C7D] ${
-              activeTab === 'quotation'
-                ? 'font-semibold text-[#0F8C7D]'
-                : 'text-[#556877] hover:text-[#16232E]'
-            }`}
-          >
-            BÁO GIÁ
-            {activeTab === 'quotation' && (
-              <span
-                className="absolute inset-x-0 -bottom-[15px] h-0.5 bg-[#0F8C7D]"
-                aria-hidden="true"
-              />
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onSelectTab('bbgn')}
-            className={`relative py-1.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#0F8C7D] ${
-              activeTab === 'bbgn'
-                ? 'font-semibold text-[#0F8C7D]'
-                : 'text-[#556877] hover:text-[#16232E]'
-            }`}
-          >
-            BBGN
-            {activeTab === 'bbgn' && (
-              <span
-                className="absolute inset-x-0 -bottom-[15px] h-0.5 bg-[#0F8C7D]"
-                aria-hidden="true"
-              />
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onSelectTab('hdn')}
-            className={`relative py-1.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#0F8C7D] ${
-              activeTab === 'hdn'
-                ? 'font-semibold text-[#0F8C7D]'
-                : 'text-[#556877] hover:text-[#16232E]'
-            }`}
-          >
-            HĐN
-            {activeTab === 'hdn' && (
-              <span
-                className="absolute inset-x-0 -bottom-[15px] h-0.5 bg-[#0F8C7D]"
-                aria-hidden="true"
-              />
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onSelectTab('dntt')}
-            className={`relative py-1.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#0F8C7D] ${
-              activeTab === 'dntt'
-                ? 'font-semibold text-[#0F8C7D]'
-                : 'text-[#556877] hover:text-[#16232E]'
-            }`}
-          >
-            GIẤY ĐNTT
-            {activeTab === 'dntt' && (
-              <span
-                className="absolute inset-x-0 -bottom-[15px] h-0.5 bg-[#0F8C7D]"
-                aria-hidden="true"
-              />
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onSelectTab('settings')}
-            className={`relative py-1.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#0F8C7D] ${
-              activeTab === 'settings'
-                ? 'font-semibold text-[#0F8C7D]'
-                : 'text-[#556877] hover:text-[#16232E]'
-            }`}
-          >
-            CÀI ĐẶT
-            {activeTab === 'settings' && (
-              <span
-                className="absolute inset-x-0 -bottom-[15px] h-0.5 bg-[#0F8C7D]"
-                aria-hidden="true"
-              />
-            )}
-          </button>
+        {/* Center: Quick-access tabs anchored consistently (desktop / tablet) */}
+        <nav
+          aria-label="Chuyển tab nhanh"
+          className="hidden items-center gap-3.5 md:flex lg:ml-2 lg:gap-4 xl:ml-8 xl:gap-6"
+        >
+          {(
+            [
+              { id: 'lookup', label: 'TRA CỨU MST' },
+              { id: 'quotation', label: 'BÁO GIÁ' },
+              { id: 'bbgn', label: 'BBGN' },
+              { id: 'hdn', label: 'HĐN' },
+              { id: 'dntt', label: 'GIẤY ĐNTT' },
+              { id: 'settings', label: 'CÀI ĐẶT' },
+            ] as const
+          ).map((tab) => {
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => onSelectTab(tab.id)}
+                className={`relative py-1.5 text-sm transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#0F8C7D] ${
+                  isActive
+                    ? 'font-semibold text-[#0F8C7D]'
+                    : 'font-medium text-[#556877] hover:text-[#16232E]'
+                }`}
+              >
+                <span className="inline-flex flex-col items-center">
+                  <span>{tab.label}</span>
+                  <span className="invisible h-0 overflow-hidden font-semibold" aria-hidden="true">
+                    {tab.label}
+                  </span>
+                </span>
+                {isActive && (
+                  <span
+                    className="absolute inset-x-0 -bottom-[15px] h-0.5 bg-[#0F8C7D]"
+                    aria-hidden="true"
+                  />
+                )}
+              </button>
+            );
+          })}
         </nav>
 
         {/* Right: Primary Action(s) */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="ml-auto flex items-center gap-1.5 shrink-0 xl:gap-2">
           {activeTab === 'hdn' && onPreviewHdn && (
             <button
               type="button"

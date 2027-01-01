@@ -384,8 +384,8 @@ export function GoogleSheetsConnectionCard({
             {needsAuth
               ? 'Đăng nhập bằng Google để đồng bộ danh sách khách hàng, báo giá, đơn hàng và cấu hình hệ thống.'
               : isCollapsed && hasAllLinksReady
-                ? `Đang đăng nhập (${googleUserEmail || 'Google'}) · Đã kết nối: ${customerSheetLabel}, ${configSheetLabel} & ${unifiedSheetLabel}.`
-                : `Đang đăng nhập (${googleUserEmail || 'Google'}). Cấu hình tập trung cả Danh sách khách hàng, Cấu hình hệ thống và file Dữ liệu Báo giá Hạng mục & Đơn hàng.`}
+                ? `Đang đăng nhập (${googleUserEmail || 'Google'}) · Đã kết nối: ${configSheetLabel}, ${customerSheetLabel} & ${unifiedSheetLabel}.`
+                : `Đang đăng nhập (${googleUserEmail || 'Google'}). Cấu hình tập trung cả Cấu hình hệ thống, Danh sách khách hàng và file Dữ liệu Báo giá Hạng mục & Đơn hàng.`}
           </p>
           {storageUsage && (
             <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
@@ -547,134 +547,7 @@ export function GoogleSheetsConnectionCard({
 
       {showExpandedBody && (
         <div className="mt-4 space-y-3">
-          {/* 1. Danh sách Khách hàng */}
-          <form
-            onSubmit={(e) => {
-              onSubmitSheetUrl(e);
-              if (sheetInput.trim()) {
-                setIsEditingLink(false);
-              }
-            }}
-            className="flex flex-col gap-2 rounded-lg border border-[#DCE6EA] bg-[#F6FAFB] p-3.5"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <label
-                htmlFor="google-sheet-url"
-                className="text-xs font-semibold text-[#16232E]"
-              >
-                Danh sách Khách hàng
-              </label>
-              <div className="flex items-center gap-3">
-                {isConnectedOk && !isEditingLink && (
-                  <button
-                    type="button"
-                    onClick={() => setIsEditingLink(true)}
-                    className="inline-flex h-8 items-center rounded-md border border-[#DCE6EA] bg-white px-2.5 text-xs font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] whitespace-nowrap"
-                  >
-                    Đổi link
-                  </button>
-                )}
-                {sheetUrl && (
-                  <a
-                    href={sheetUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-xs font-medium text-[#0F8C7D] hover:underline"
-                  >
-                    <span>Mở Sheet</span>
-                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                  </a>
-                )}
-              </div>
-            </div>
-
-            {showLinkInput && (
-              <div className="flex flex-col gap-2 sm:flex-row">
-                <input
-                  ref={customerSheetInputRef}
-                  id="google-sheet-url"
-                  type="url"
-                  placeholder="Dán link Google Sheet Danh sách khách hàng (https://docs.google.com/spreadsheets/d/...)"
-                  value={sheetInput}
-                  onChange={(e) => onChangeSheetInput(e.target.value)}
-                  className="h-10 flex-1 rounded-md border border-[#DCE6EA] bg-white px-3 text-sm text-[#16232E] placeholder:text-[#8496A4] focus:border-[#0F8C7D] focus:outline-none"
-                />
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="submit"
-                    disabled={isSyncingSheet}
-                    className="inline-flex h-10 items-center justify-center rounded-lg bg-[#0F8C7D] px-3.5 text-sm font-medium text-white transition-colors hover:bg-[#0C7568] disabled:opacity-60 whitespace-nowrap shrink-0"
-                  >
-                    {isSyncingSheet ? (
-                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                    ) : (
-                      'Lưu link'
-                    )}
-                  </button>
-                  {isConnectedOk && isEditingLink && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onChangeSheetInput(sheetUrl);
-                        setIsEditingLink(false);
-                      }}
-                      className="inline-flex h-10 items-center justify-center rounded-lg border border-[#DCE6EA] bg-white px-3 text-xs font-medium text-[#556877] hover:bg-[#EFF5F7] whitespace-nowrap shrink-0"
-                    >
-                      Hủy
-                    </button>
-                  )}
-                  {!sheetUrl && !needsAuth && (
-                    <button
-                      type="button"
-                      disabled={isSyncingSheet}
-                      onClick={onCreateNewSheet}
-                      title="Tạo Google Sheet mới tự động"
-                      className="inline-flex h-10 items-center gap-1 rounded-lg border border-[#DCE6EA] bg-white px-2.5 text-xs font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] disabled:opacity-60 whitespace-nowrap shrink-0"
-                    >
-                      <FilePlus2 className="h-3.5 w-3.5 text-[#0F8C7D]" aria-hidden="true" />
-                      <span>Tạo mới</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#556877]">
-              <span>
-                {isSheetConnected && sheetMeta
-                  ? `Đã kết nối: ${sheetMeta.spreadsheetTitle} (${sheetMeta.sheetTitle})`
-                  : sheetUrl
-                    ? 'Đã ghi nhớ link — đăng nhập Google để đồng bộ dữ liệu.'
-                    : 'Chưa liên kết bảng tính khách hàng.'}
-              </span>
-              {sheetMeta && sheetMeta.allTabs.length > 1 && (
-                <select
-                  aria-label="Chọn tab Google Sheet Danh sách khách hàng"
-                  value={sheetMeta.sheetTitle}
-                  onChange={(e) => onSelectSheetTab(e.target.value)}
-                  className="h-8 rounded-md border border-[#DCE6EA] bg-white px-2 text-xs font-medium text-[#16232E] focus:border-[#0F8C7D] focus:outline-none"
-                >
-                  {sheetMeta.allTabs.map((t) => (
-                    <option key={t.sheetId} value={t.title}>
-                      Tab: {t.title}
-                    </option>
-                  ))}
-                </select>
-              )}
-            </div>
-
-            {sheetSyncError && (
-              <div
-                role="alert"
-                className="mt-1 flex items-start gap-2 rounded-md border border-[#F2C7C1] bg-[#FDF2F0] px-3 py-2 text-xs text-[#C93B2B]"
-              >
-                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span className="break-words">{sheetSyncError}</span>
-              </div>
-            )}
-          </form>
-
-          {/* 2. Cấu hình hệ thống */}
+          {/* 1. Cấu hình hệ thống */}
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -809,6 +682,133 @@ export function GoogleSheetsConnectionCard({
               >
                 <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span className="break-words">{systemConfigError}</span>
+              </div>
+            )}
+          </form>
+
+          {/* 2. Danh sách Khách hàng */}
+          <form
+            onSubmit={(e) => {
+              onSubmitSheetUrl(e);
+              if (sheetInput.trim()) {
+                setIsEditingLink(false);
+              }
+            }}
+            className="flex flex-col gap-2 rounded-lg border border-[#DCE6EA] bg-[#F6FAFB] p-3.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label
+                htmlFor="google-sheet-url"
+                className="text-xs font-semibold text-[#16232E]"
+              >
+                Danh sách Khách hàng
+              </label>
+              <div className="flex items-center gap-3">
+                {isConnectedOk && !isEditingLink && (
+                  <button
+                    type="button"
+                    onClick={() => setIsEditingLink(true)}
+                    className="inline-flex h-8 items-center rounded-md border border-[#DCE6EA] bg-white px-2.5 text-xs font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] whitespace-nowrap"
+                  >
+                    Đổi link
+                  </button>
+                )}
+                {sheetUrl && (
+                  <a
+                    href={sheetUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-[#0F8C7D] hover:underline"
+                  >
+                    <span>Mở Sheet</span>
+                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                  </a>
+                )}
+              </div>
+            </div>
+
+            {showLinkInput && (
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <input
+                  ref={customerSheetInputRef}
+                  id="google-sheet-url"
+                  type="url"
+                  placeholder="Dán link Google Sheet Danh sách khách hàng (https://docs.google.com/spreadsheets/d/...)"
+                  value={sheetInput}
+                  onChange={(e) => onChangeSheetInput(e.target.value)}
+                  className="h-10 flex-1 rounded-md border border-[#DCE6EA] bg-white px-3 text-sm text-[#16232E] placeholder:text-[#8496A4] focus:border-[#0F8C7D] focus:outline-none"
+                />
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="submit"
+                    disabled={isSyncingSheet}
+                    className="inline-flex h-10 items-center justify-center rounded-lg bg-[#0F8C7D] px-3.5 text-sm font-medium text-white transition-colors hover:bg-[#0C7568] disabled:opacity-60 whitespace-nowrap shrink-0"
+                  >
+                    {isSyncingSheet ? (
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      'Lưu link'
+                    )}
+                  </button>
+                  {isConnectedOk && isEditingLink && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onChangeSheetInput(sheetUrl);
+                        setIsEditingLink(false);
+                      }}
+                      className="inline-flex h-10 items-center justify-center rounded-lg border border-[#DCE6EA] bg-white px-3 text-xs font-medium text-[#556877] hover:bg-[#EFF5F7] whitespace-nowrap shrink-0"
+                    >
+                      Hủy
+                    </button>
+                  )}
+                  {!sheetUrl && !needsAuth && (
+                    <button
+                      type="button"
+                      disabled={isSyncingSheet}
+                      onClick={onCreateNewSheet}
+                      title="Tạo Google Sheet mới tự động"
+                      className="inline-flex h-10 items-center gap-1 rounded-lg border border-[#DCE6EA] bg-white px-2.5 text-xs font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] disabled:opacity-60 whitespace-nowrap shrink-0"
+                    >
+                      <FilePlus2 className="h-3.5 w-3.5 text-[#0F8C7D]" aria-hidden="true" />
+                      <span>Tạo mới</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#556877]">
+              <span>
+                {isSheetConnected && sheetMeta
+                  ? `Đã kết nối: ${sheetMeta.spreadsheetTitle} (${sheetMeta.sheetTitle})`
+                  : sheetUrl
+                    ? 'Đã ghi nhớ link — đăng nhập Google để đồng bộ dữ liệu.'
+                    : 'Chưa liên kết bảng tính khách hàng.'}
+              </span>
+              {sheetMeta && sheetMeta.allTabs.length > 1 && (
+                <select
+                  aria-label="Chọn tab Google Sheet Danh sách khách hàng"
+                  value={sheetMeta.sheetTitle}
+                  onChange={(e) => onSelectSheetTab(e.target.value)}
+                  className="h-8 rounded-md border border-[#DCE6EA] bg-white px-2 text-xs font-medium text-[#16232E] focus:border-[#0F8C7D] focus:outline-none"
+                >
+                  {sheetMeta.allTabs.map((t) => (
+                    <option key={t.sheetId} value={t.title}>
+                      Tab: {t.title}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            {sheetSyncError && (
+              <div
+                role="alert"
+                className="mt-1 flex items-start gap-2 rounded-md border border-[#F2C7C1] bg-[#FDF2F0] px-3 py-2 text-xs text-[#C93B2B]"
+              >
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="break-words">{sheetSyncError}</span>
               </div>
             )}
           </form>
