@@ -2,10 +2,10 @@ import {
   Check,
   Copy,
   Download,
-  ExternalLink,
   Eye,
   FileImage,
   FileText,
+  FolderOpen,
   Maximize2,
   Minimize2,
   X,
@@ -15,6 +15,9 @@ import type { ExportedFilePreview } from '../utils/exportQuotationPdf';
 
 interface ExportedFilePreviewModalProps {
   preview: ExportedFilePreview | null;
+  savedFolderPath?: string | null;
+  customerFolderName?: string | null;
+  onChangeCustomerFolder?: () => void;
   onClose: () => void;
 }
 
@@ -52,7 +55,13 @@ async function imageUrlToPngBlob(url: string): Promise<Blob> {
  * In-app viewer opened immediately after exporting a PDF/PNG or clicking "Xem trước" on HĐN.
  * Supports one-click COPY + Ctrl+C shortcut so users can paste straight into Zalo/chat.
  */
-export function ExportedFilePreviewModal({ preview, onClose }: ExportedFilePreviewModalProps) {
+export function ExportedFilePreviewModal({
+  preview,
+  savedFolderPath,
+  customerFolderName,
+  onChangeCustomerFolder,
+  onClose,
+}: ExportedFilePreviewModalProps) {
   const [copyState, setCopyState] = useState<'idle' | 'copying' | 'copied' | 'error'>('idle');
   const [copyTarget, setCopyTarget] = useState<'image' | 'pdf' | null>(null);
   const [copyMessage, setCopyMessage] = useState<string>('');
@@ -113,57 +122,21 @@ export function ExportedFilePreviewModal({ preview, onClose }: ExportedFilePrevi
     }
   }, [preview]);
 
-  const handleCopyPdf = useCallback(async () => {
+  const handleOpenPdfFolder = useCallback(() => {
     if (!preview || preview.kind !== 'pdf') return;
     if (resetTimerRef.current !== null) {
       window.clearTimeout(resetTimerRef.current);
       resetTimerRef.current = null;
     }
-
-    if (
-      typeof navigator === 'undefined' ||
-      !navigator.clipboard ||
-      typeof navigator.clipboard.write !== 'function' ||
-      typeof ClipboardItem === 'undefined'
-    ) {
-      setCopyState('error');
-      setCopyTarget(null);
-      setCopyMessage('Trình duyệt không hỗ trợ copy trực tiếp file PDF. Vui lòng dùng nút Tải lại.');
-      return;
-    }
-
-    setCopyState('copying');
-    setCopyMessage('');
-    try {
-      const res = await fetch(preview.fileUrl);
-      const rawBlob = await res.blob();
-      const pdfBlob =
-        rawBlob.type === 'application/pdf'
-          ? rawBlob
-          : new Blob([rawBlob], { type: 'application/pdf' });
-      const supportsPdfMime =
-        typeof ClipboardItem.supports !== 'function' ||
-        ClipboardItem.supports('application/pdf');
-      if (!supportsPdfMime) {
-        throw new Error('UNSUPPORTED_PDF_MIME');
-      }
-      await navigator.clipboard.write([new ClipboardItem({ 'application/pdf': pdfBlob })]);
-      setCopyState('copied');
-      setCopyTarget('pdf');
-      setCopyMessage('Đã copy file PDF! Dán nhanh (Ctrl+V) vào Zalo hoặc ứng dụng hỗ trợ PDF.');
-      resetTimerRef.current = window.setTimeout(() => {
-        setCopyState('idle');
-        setCopyTarget(null);
-        setCopyMessage('');
-      }, 3000);
-    } catch {
-      setCopyState('error');
-      setCopyTarget(null);
-      setCopyMessage(
-        'Trình duyệt hiện tại chưa cho phép copy trực tiếp file PDF vào clipboard. Bạn hãy bấm "COPY ảnh" để dán nhanh hoặc bấm "Tải lại" rồi gửi file PDF.'
-      );
-    }
-  }, [preview]);
+    const locationText = savedFolderPath
+      ? `Thư mục đã lưu: "${savedFolderPath}".`
+      : 'File PDF đã tải vào thư mục Downloads của trình duyệt.';
+    setCopyState('copied');
+    setCopyTarget('pdf');
+    setCopyMessage(
+      `${locationText} Trình duyệt web không được phép tự mở cửa sổ File Explorer/Finder — hãy mở thư mục này hoặc bấm "Tải lại" để lấy file PDF.`
+    );
+  }, [preview, savedFolderPath]);
 
   useEffect(() => {
     if (!preview) return;
@@ -180,14 +153,14 @@ export function ExportedFilePreviewModal({ preview, onClose }: ExportedFilePrevi
           if (activePreview.previewImageUrl || activePreview.kind !== 'pdf') {
             void handleCopyImage();
           } else {
-            void handleCopyPdf();
+            handleOpenPdfFolder();
           }
         }
       }
     }
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [preview, onClose, handleCopyImage, handleCopyPdf]);
+  }, [preview, onClose, handleCopyImage, handleOpenPdfFolder]);
 
   if (!preview) return null;
 
@@ -256,26 +229,12 @@ export function ExportedFilePreviewModal({ preview, onClose }: ExportedFilePrevi
             {isPdf && (
               <button
                 type="button"
-                disabled={copyState === 'copying'}
-                onClick={() => void handleCopyPdf()}
-                title="Copy file PDF"
-                className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-bold transition-colors disabled:opacity-60 whitespace-nowrap ${
-                  copyState === 'copied' && copyTarget === 'pdf'
-                    ? 'border-[#CC0000] bg-[#FDF2F0] text-[#CC0000]'
-                    : 'border-[#CC0000]/40 bg-white text-[#CC0000] hover:bg-[#FDF2F0]'
-                }`}
+                onClick={handleOpenPdfFolder}
+                title="Xem đường dẫn thư mục chứa file PDF"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#CC0000]/40 bg-white px-3 text-xs font-bold text-[#CC0000] transition-colors hover:bg-[#FDF2F0] whitespace-nowrap"
               >
-                {copyState === 'copied' && copyTarget === 'pdf' ? (
-                  <>
-                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>ĐÃ COPY PDF</span>
-                  </>
-                ) : (
-                  <>
-                    <FileText className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>COPY PDF</span>
-                  </>
-                )}
+                <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Mở thư mục chứa PDF</span>
               </button>
             )}
 
@@ -298,18 +257,6 @@ export function ExportedFilePreviewModal({ preview, onClose }: ExportedFilePrevi
                 )}
               </button>
             )}
-
-            {isPdf && (
-              <a
-                href={preview.fileUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#DCE6EA] bg-white px-3 text-xs font-semibold text-[#16232E] transition-colors hover:bg-[#EFF5F7]"
-              >
-                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                <span className="hidden sm:inline">Mở PDF tab mới</span>
-              </a>
-            )}
             <a
               href={preview.fileUrl}
               download={preview.fileName}
@@ -329,7 +276,7 @@ export function ExportedFilePreviewModal({ preview, onClose }: ExportedFilePrevi
           </div>
         </div>
 
-        {/* Copy feedback banner */}
+        {/* Copy / folder feedback banner */}
         {copyMessage && (
           <div
             role="status"
@@ -340,6 +287,33 @@ export function ExportedFilePreviewModal({ preview, onClose }: ExportedFilePrevi
             }`}
           >
             {copyMessage}
+          </div>
+        )}
+
+        {/* Saved customer folder footer bar */}
+        {!isPreviewOnly && (savedFolderPath || customerFolderName || onChangeCustomerFolder) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#DCE6EA] bg-[#F6FAFB] px-4 py-1.5 text-xs text-[#556877]">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[#0F8C7D]" aria-hidden="true" />
+              <span className="truncate">
+                Thư mục khách hàng:{' '}
+                <strong className="font-semibold text-[#16232E]">
+                  {customerFolderName || savedFolderPath || 'Chưa đặt'}
+                </strong>
+                {savedFolderPath && customerFolderName && savedFolderPath !== customerFolderName
+                  ? ` (${savedFolderPath})`
+                  : ''}
+              </span>
+            </div>
+            {onChangeCustomerFolder && (
+              <button
+                type="button"
+                onClick={onChangeCustomerFolder}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-[#DCE6EA] bg-white px-2.5 text-[11px] font-semibold text-[#0C7568] transition-colors hover:bg-[#EBF7F5] whitespace-nowrap"
+              >
+                Đổi thư mục Khách hàng
+              </button>
+            )}
           </div>
         )}
 

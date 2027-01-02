@@ -5,7 +5,6 @@ import {
   Eye,
   FileDown,
   FileText,
-  ImageDown,
   Loader2,
   Menu,
   Printer,
@@ -311,26 +310,6 @@ export function TopBar({
                 <>
                   <Eye className="h-4 w-4 shrink-0 text-[#556877]" aria-hidden="true" />
                   <span>Xem trước</span>
-                </>
-              )}
-            </button>
-          )}
-          {activeTab === 'hdn' && onExportImage && (
-            <button
-              type="button"
-              disabled={isExportingImage || isExportingPdf || isPreviewingHdn}
-              onClick={onExportImage}
-              className="inline-flex h-10 items-center gap-2 rounded-lg border border-[#0F8C7D]/45 bg-[#EBF7F5] px-3 text-sm font-medium text-[#0C7568] transition-colors hover:bg-[#DCF1ED] disabled:opacity-65 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F8C7D] sm:px-3.5"
-            >
-              {isExportingImage ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin shrink-0" aria-hidden="true" />
-                  <span className="hidden sm:inline">Đang xuất ảnh…</span>
-                </>
-              ) : (
-                <>
-                  <ImageDown className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>Xuất ảnh</span>
                 </>
               )}
             </button>

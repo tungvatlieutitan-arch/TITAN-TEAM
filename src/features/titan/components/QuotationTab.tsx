@@ -35,10 +35,12 @@ import {
   addCustomMaterialUnit,
   applyDimensionChangeWithPipeCalc,
   buildAutoProductName,
+  buildShapeDimDisplayKey,
   deleteMaterialGrade,
   deleteMaterialShape,
   getDefaultDensityForGrade,
   getDefaultUnitForShape,
+  loadEditableCustomShapes,
   loadMaterialGradesByRecent,
   loadMaterialShapesByRecent,
   loadMaterialUnitsByRecent,
@@ -47,6 +49,10 @@ import {
   recordRecentMaterialGrade,
   recordRecentMaterialShape,
   recordRecentMaterialUnit,
+  saveDimDisplayName,
+  updateCustomMaterialShape,
+  validateCustomShapeWeightFormula,
+  type CustomShapeEditorData,
 } from '../utils/materialCatalog';
 import { formatVnd, readVietnameseMoney } from '../utils/vietnameseMoney';
 import type { SaveCustomerResult } from './TaxLookupTab';
@@ -78,6 +84,7 @@ interface QuotationTabProps {
   onGoogleLogin: () => Promise<unknown>;
   catalogVersion: number;
   onCatalogUpdated: () => void;
+  missingLinksWarning?: string | null;
   onSaveCustomer: (
     customer: Omit<SavedCustomer, 'id' | 'rowNumber'>,
     options?: { overwriteRowNumber?: number }
@@ -240,6 +247,7 @@ export function QuotationTab({
   onDeleteQueuedQuote,
   onCheckQueuedQuoteSaveStatus,
   onSaveQueuedQuote,
+  missingLinksWarning = null,
   savedBbgns,
   onCreateBbgnFromArchived,
   onCreateBbgnFromHistoryGroup,
@@ -668,14 +676,20 @@ export function QuotationTab({
       return;
     }
     const seen = new Set<string>();
-    const cleanedFields: Array<{ key: string; label: string; title: string }> = [];
+    const cleanedFields: Array<{ key: string; label: string; title: string; displayName: string }> =
+      [];
     for (const f of customShapeModal.fields) {
       const label = f.label.trim();
       if (!label) continue;
       const lower = label.toLocaleLowerCase('vi');
       if (seen.has(lower)) continue;
       seen.add(lower);
-      cleanedFields.push({ key: label, label, title: f.title.trim() || label });
+      cleanedFields.push({
+        key: label,
+        label,
+        title: f.title.trim() || label,
+        displayName: f.displayName,
+      });
     }
     const normRaw = normalizeShapeKey(raw);
     const isBuiltIn = DEFAULT_MATERIAL_SHAPES.some((s) => normalizeShapeKey(s) === normRaw);
@@ -687,14 +701,35 @@ export function QuotationTab({
       );
       return;
     }
+    const trimmedFormula = customShapeModal.weightFormula.trim();
+    if (trimmedFormula) {
+      const formulaErr = validateCustomShapeWeightFormula(
+        trimmedFormula,
+        cleanedFields.map((f) => f.label)
+      );
+      if (formulaErr) {
+        setCustomShapeModal((prev) => (prev ? { ...prev, error: formulaErr } : prev));
+        return;
+      }
+    }
     const nextList = addCustomMaterialShape(
       raw,
-      isBuiltIn ? undefined : cleanedFields,
+      isBuiltIn
+        ? undefined
+        : cleanedFields.map(({ key, label, title }) => ({ key, label, title })),
       customShapeModal.displayName,
-      customShapeModal.defaultUnit
+      customShapeModal.defaultUnit,
+      trimmedFormula
     );
     const savedValue =
       nextList.find((s) => s.toLocaleLowerCase('vi') === raw.toLocaleLowerCase('vi')) ?? raw;
+    if (!isBuiltIn) {
+      for (const f of cleanedFields) {
+        if (f.displayName.length > 0) {
+          saveDimDisplayName(buildShapeDimDisplayKey(savedValue, f.label), f.displayName);
+        }
+      }
+    }
     recordRecentMaterialShape(savedValue);
     setMaterialShapes(loadMaterialShapesByRecent());
     onCatalogUpdated();
@@ -721,6 +756,53 @@ export function QuotationTab({
       }),
     }));
     setCustomShapeModal(null);
+  }
+
+  function handleSaveEditedShape(data: CustomShapeEditorData): string | null {
+    const cleanedFields: Array<{ key: string; label: string; title: string; displayName: string }> =
+      [];
+    if (!data.isBuiltIn) {
+      const hasMissingLabel = data.fields.some(
+        (f) => !f.label.trim() && (f.title.trim().length > 0 || f.displayName.trim().length > 0)
+      );
+      if (hasMissingLabel) {
+        return 'Vui lòng nhập ký hiệu cho ô kích thước hoặc xóa dòng trống.';
+      }
+      const seen = new Set<string>();
+      for (const f of data.fields) {
+        const label = f.label.trim();
+        if (!label) continue;
+        const lower = label.toLocaleLowerCase('vi');
+        if (seen.has(lower)) {
+          return `Ký hiệu "${label}" bị trùng. Vui lòng đặt tên ký hiệu khác nhau.`;
+        }
+        seen.add(lower);
+        cleanedFields.push({
+          key: label,
+          label,
+          title: f.title.trim() || label,
+          displayName: f.displayName,
+        });
+      }
+    }
+    const fieldNamesForValidation = data.isBuiltIn
+      ? data.fields.map((f) => f.label)
+      : cleanedFields.map((f) => f.label);
+    const trimmedFormula = data.weightFormula.trim();
+    if (trimmedFormula) {
+      const formulaErr = validateCustomShapeWeightFormula(trimmedFormula, fieldNamesForValidation);
+      if (formulaErr) return formulaErr;
+    }
+    updateCustomMaterialShape({
+      shape: data.name,
+      ...(data.isBuiltIn ? {} : { fields: cleanedFields }),
+      displayName: data.displayName,
+      defaultUnit: data.defaultUnit,
+      weightFormula: trimmedFormula,
+    });
+    setMaterialShapes(loadMaterialShapesByRecent());
+    onCatalogUpdated();
+    return null;
   }
 
   function handleSaveCustomUnitModal() {
@@ -994,6 +1076,7 @@ export function QuotationTab({
                 name: '',
                 displayName: '',
                 defaultUnit: '',
+                weightFormula: '',
                 fields: [],
                 error: '',
               })
@@ -1229,7 +1312,9 @@ export function QuotationTab({
         customUnitModal={customUnitModal}
         materialGrades={materialGrades}
         materialShapes={materialShapes}
+        editableCustomShapes={loadEditableCustomShapes()}
         materialUnits={materialUnits}
+        missingLinksWarning={missingLinksWarning}
         onChangeGradeModal={setCustomGradeModal}
         onSaveGradeModal={handleSaveCustomGradeModal}
         onDeleteGrade={handleDeleteMaterialGrade}
@@ -1238,10 +1323,17 @@ export function QuotationTab({
         onAddShapeFieldRow={() => {
           const id = `dim-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
           setCustomShapeModal((prev) =>
-            prev ? { ...prev, error: '', fields: [...prev.fields, { id, label: '', title: '' }] } : prev
+            prev
+              ? {
+                  ...prev,
+                  error: '',
+                  fields: [...prev.fields, { id, label: '', title: '', displayName: '' }],
+                }
+              : prev
           );
         }}
         onSaveShapeModal={handleSaveCustomShapeModal}
+        onSaveEditedShape={handleSaveEditedShape}
         onDeleteShape={handleDeleteMaterialShape}
         onCloseShapeModal={() => setCustomShapeModal(null)}
         onChangeUnitModal={setCustomUnitModal}

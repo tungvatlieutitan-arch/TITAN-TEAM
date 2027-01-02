@@ -463,20 +463,71 @@ export function HdnHistoryModal({
       ...(rec.sourceQuoteNumber ? { quoteNumber: rec.sourceQuoteNumber } : {}),
     });
     const quoteHdn = quoteEntry ? findLinkedHdnForQuote(quoteEntry) : { linked: false, record: null };
-    const matched = directById ?? directByNum ?? quoteHdn.record;
-    return { linked: Boolean(matched || quoteHdn.linked), record: matched, quoteEntry };
+    const doesHdnMatchBbgn = (hdn: ArchivedHdn | null): boolean => {
+      if (!hdn) return true;
+      const targetBatchIds = new Set<string>();
+      const targetBbgnNums = new Set<string>();
+      const collect = (batchId?: string, bbgnNum?: string) => {
+        const b = (batchId ?? '').trim();
+        const n = (bbgnNum ?? '').trim().toLocaleUpperCase('vi');
+        if (b) targetBatchIds.add(b);
+        if (n) targetBbgnNums.add(n);
+      };
+      collect(hdn.sourceBbgnBatchId, hdn.sourceBbgnNumber);
+      collect(hdn.draft?.sourceBbgnBatchId, hdn.draft?.sourceBbgnNumber);
+      for (const sq of hdn.sourceQuotes ?? hdn.draft?.sourceQuotes ?? []) {
+        collect(sq.sourceBbgnBatchId, sq.sourceBbgnNumber);
+      }
+      // Legacy HĐNs created without a specific BBGN reference stay linked at quote level
+      if (targetBatchIds.size === 0 && targetBbgnNums.size === 0) return true;
+      const recBatchId = (rec.batchId ?? '').trim();
+      const recBbgnNum = (rec.bbgnNumber ?? '').trim().toLocaleUpperCase('vi');
+      return (
+        (Boolean(recBatchId) && targetBatchIds.has(recBatchId)) ||
+        (Boolean(recBbgnNum) && targetBbgnNums.has(recBbgnNum))
+      );
+    };
+    const quoteHdnMatchesThisBbgn = doesHdnMatchBbgn(quoteHdn.record);
+    const matched = directById ?? directByNum ?? (quoteHdnMatchesThisBbgn ? quoteHdn.record : null);
+    return {
+      linked: Boolean(matched || (quoteHdn.linked && quoteHdnMatchesThisBbgn)),
+      record: matched,
+      quoteEntry,
+    };
   }
 
   function findLinkedBbgnsForHdn(rec: ArchivedHdn): ArchivedBbgn[] {
     const map = new Map<string, ArchivedBbgn>();
-    const addByParams = (archId?: string, key?: string, num?: string) => {
+    const addByParams = (
+      archId?: string,
+      key?: string,
+      num?: string,
+      specificBbgnBatchId?: string,
+      specificBbgnNumber?: string
+    ) => {
+      // When the HĐN explicitly recorded which BBGN batch it came from, match ONLY that BBGN
+      const cleanBatchId = (specificBbgnBatchId ?? '').trim();
+      const cleanBbgnNum = (specificBbgnNumber ?? '').trim().toLocaleUpperCase('vi');
+      if (cleanBatchId || cleanBbgnNum) {
+        const matched = savedBbgns.find(
+          (b) =>
+            (cleanBatchId && (b.batchId === cleanBatchId || b.id.endsWith(`::${cleanBatchId}`))) ||
+            (cleanBbgnNum && b.bbgnNumber.trim().toLocaleUpperCase('vi') === cleanBbgnNum)
+        );
+        if (matched) {
+          map.set(matched.id, matched);
+          return;
+        }
+      }
       if (archId && savedBbgnLookup.byBbgnId.has(archId)) {
         const b = savedBbgnLookup.byBbgnId.get(archId)!;
         map.set(b.id, b);
+        return;
       }
       if (num && savedBbgnLookup.byBbgnNum.has(num.trim().toLocaleUpperCase('vi'))) {
         const b = savedBbgnLookup.byBbgnNum.get(num.trim().toLocaleUpperCase('vi'))!;
         map.set(b.id, b);
+        return;
       }
       const qEntry = findQuoteEntryByLink({
         ...(archId ? { archivedId: archId } : {}),
@@ -487,13 +538,25 @@ export function HdnHistoryModal({
         for (const b of findBbgnsForQuote(qEntry)) map.set(b.id, b);
       }
     };
-    addByParams(
-      rec.sourceArchivedId ?? rec.draft?.sourceArchivedId,
-      rec.sourceQuoteKey ?? rec.draft?.sourceQuoteKey,
-      rec.sourceQuoteNumber ?? rec.draft?.sourceQuoteNumber
-    );
-    for (const sq of rec.sourceQuotes ?? rec.draft?.sourceQuotes ?? []) {
-      addByParams(sq.sourceArchivedId, sq.sourceQuoteKey, sq.sourceQuoteNumber);
+    const multi = rec.sourceQuotes ?? rec.draft?.sourceQuotes ?? [];
+    if (multi.length > 0) {
+      for (const sq of multi) {
+        addByParams(
+          sq.sourceArchivedId,
+          sq.sourceQuoteKey,
+          sq.sourceQuoteNumber,
+          sq.sourceBbgnBatchId ?? rec.sourceBbgnBatchId ?? rec.draft?.sourceBbgnBatchId,
+          sq.sourceBbgnNumber ?? rec.sourceBbgnNumber ?? rec.draft?.sourceBbgnNumber
+        );
+      }
+    } else {
+      addByParams(
+        rec.sourceArchivedId ?? rec.draft?.sourceArchivedId,
+        rec.sourceQuoteKey ?? rec.draft?.sourceQuoteKey,
+        rec.sourceQuoteNumber ?? rec.draft?.sourceQuoteNumber,
+        rec.sourceBbgnBatchId ?? rec.draft?.sourceBbgnBatchId,
+        rec.sourceBbgnNumber ?? rec.draft?.sourceBbgnNumber
+      );
     }
     return [...map.values()].sort((a, b) => (a.batchNumber ?? 0) - (b.batchNumber ?? 0));
   }

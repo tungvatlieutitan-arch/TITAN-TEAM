@@ -129,44 +129,115 @@ export async function ensureDirectoryWritePermission(
   }
 }
 
+export function isAbsoluteOsPath(raw: string): boolean {
+  const s = raw.trim();
+  return /^[A-Za-z]:[\\/]/.test(s) || /^\\\\/.test(s) || s.startsWith('/');
+}
+
+export function splitRelativeFolderSegments(rawFolderName: string): string[] {
+  const trimmed = rawFolderName.trim();
+  if (!trimmed || isAbsoluteOsPath(trimmed)) return [];
+  return trimmed
+    .split(/[\\/]+/)
+    .map((part) => sanitizeFolderName(part))
+    .filter(Boolean);
+}
+
 export async function getCustomerSubfolderIfExists(
   rootHandle: FileSystemDirectoryHandle,
   rawFolderName: string
 ): Promise<FileSystemDirectoryHandle | null> {
-  const cleanName = sanitizeFolderName(rawFolderName);
-  if (!cleanName) return null;
-  try {
-    return await rootHandle.getDirectoryHandle(cleanName, { create: false });
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'NotFoundError') {
-      return null;
+  const segments = splitRelativeFolderSegments(rawFolderName);
+  if (segments.length === 0) return null;
+  let current = rootHandle;
+  for (const segment of segments) {
+    try {
+      current = await current.getDirectoryHandle(segment, { create: false });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'NotFoundError') {
+        return null;
+      }
+      throw err;
     }
-    throw err;
   }
+  return current;
 }
 
 export async function createCustomerSubfolder(
   rootHandle: FileSystemDirectoryHandle,
   rawFolderName: string
 ): Promise<FileSystemDirectoryHandle> {
-  const cleanName = sanitizeFolderName(rawFolderName);
-  if (!cleanName) {
-    throw new Error('Tên thư mục khách hàng không hợp lệ.');
+  const segments = splitRelativeFolderSegments(rawFolderName);
+  if (segments.length === 0) {
+    throw new Error(
+      isAbsoluteOsPath(rawFolderName)
+        ? 'Vui lòng nhập tên thư mục con nằm trong thư mục gốc (không dán đường dẫn đầy đủ như C:\\... hay D:\\...).'
+        : 'Tên thư mục khách hàng không hợp lệ.'
+    );
   }
-  return rootHandle.getDirectoryHandle(cleanName, { create: true });
+  let current = rootHandle;
+  for (const segment of segments) {
+    current = await current.getDirectoryHandle(segment, { create: true });
+  }
+  return current;
+}
+
+function isStaleOrLockedFileError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = `${err.name} ${err.message}`;
+  return (
+    err.name === 'InvalidStateError' ||
+    err.name === 'NoModificationAllowedError' ||
+    /state cached in an interface object/i.test(msg) ||
+    /state had changed since it was read from disk/i.test(msg) ||
+    /no modification allowed/i.test(msg) ||
+    /being used by another process/i.test(msg) ||
+    /locked/i.test(msg)
+  );
+}
+
+function appendFileSuffix(fileName: string, counter: number): string {
+  const dotIdx = fileName.lastIndexOf('.');
+  if (dotIdx <= 0) return `${fileName} (${counter})`;
+  return `${fileName.slice(0, dotIdx)} (${counter})${fileName.slice(dotIdx)}`;
 }
 
 export async function writeBlobToDirectory(
   dirHandle: FileSystemDirectoryHandle,
   fileName: string,
   blob: Blob
-): Promise<void> {
-  const fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
-  const writable = await fileHandle.createWritable();
+): Promise<string> {
+  const tryWrite = async (targetName: string): Promise<void> => {
+    const fileHandle = await dirHandle.getFileHandle(targetName, { create: true });
+    const writable = await fileHandle.createWritable();
+    try {
+      await writable.write(blob);
+    } finally {
+      await writable.close();
+    }
+  };
+
   try {
-    await writable.write(blob);
-  } finally {
-    await writable.close();
+    await tryWrite(fileName);
+    return fileName;
+  } catch (firstErr) {
+    if (!isStaleOrLockedFileError(firstErr)) {
+      throw firstErr;
+    }
+    let lastErr: unknown = firstErr;
+    for (let i = 1; i <= 20; i++) {
+      const candidate = appendFileSuffix(fileName, i);
+      try {
+        await tryWrite(candidate);
+        return candidate;
+      } catch (retryErr) {
+        if (!isStaleOrLockedFileError(retryErr)) {
+          throw retryErr;
+        }
+        lastErr = retryErr;
+      }
+    }
+    throw lastErr;
   }
 }
 

@@ -31,6 +31,8 @@ export const DEFAULT_MATERIAL_SHAPES: readonly string[] = [
   'Cuộn',
   'Tấm',
   'Ống',
+  'Ống oval (Elip)',
+  'Ống oval (Viên nhộng)',
   'Láp',
   'La',
   'Vuông đặc',
@@ -63,6 +65,7 @@ const CUSTOM_GRADES_KEY = 'alu_custom_material_grades_v1';
 const CUSTOM_SHAPES_KEY = 'alu_custom_material_shapes_v1';
 const CUSTOM_UNITS_KEY = 'alu_custom_material_units_v1';
 const CUSTOM_SHAPE_DIMS_KEY = 'alu_custom_shape_dims_v1';
+const CUSTOM_SHAPE_FORMULAS_KEY = 'alu_custom_shape_formulas_v1';
 const CUSTOM_GRADE_DENSITIES_KEY = 'alu_custom_grade_densities_v1';
 const GRADE_DISPLAY_NAMES_KEY = 'alu_grade_display_names_v1';
 const SHAPE_DISPLAY_NAMES_KEY = 'alu_shape_display_names_v1';
@@ -536,11 +539,54 @@ export function saveCustomShapeDims(shape: string, fields: DimensionField[]): vo
   }
 }
 
+export function loadCustomShapeFormulasMap(): Record<string, string> {
+  return readStringMap(CUSTOM_SHAPE_FORMULAS_KEY);
+}
+
+export function saveCustomShapeFormulasMap(map: Record<string, string>): void {
+  const normalized: Record<string, string> = {};
+  for (const [k, v] of Object.entries(map)) {
+    const nk = normalizeShapeKey(k);
+    const trimmed = v.trim();
+    if (nk && trimmed) normalized[nk] = trimmed;
+  }
+  saveStringMap(CUSTOM_SHAPE_FORMULAS_KEY, normalized);
+}
+
+export function saveCustomShapeFormula(shape: string, formula: string): void {
+  const nk = normalizeShapeKey(shape);
+  if (!nk) return;
+  const map = loadCustomShapeFormulasMap();
+  const trimmed = formula.trim();
+  if (trimmed) {
+    map[nk] = trimmed;
+  } else {
+    delete map[nk];
+  }
+  saveStringMap(CUSTOM_SHAPE_FORMULAS_KEY, map);
+}
+
+export function deleteCustomShapeFormula(shape: string): void {
+  const nk = normalizeShapeKey(shape);
+  if (!nk) return;
+  const map = loadCustomShapeFormulasMap();
+  if (map[nk] === undefined) return;
+  delete map[nk];
+  saveStringMap(CUSTOM_SHAPE_FORMULAS_KEY, map);
+}
+
+export function getCustomShapeFormula(shape?: string): string {
+  const nk = normalizeShapeKey(shape);
+  if (!nk) return '';
+  return loadCustomShapeFormulasMap()[nk] ?? '';
+}
+
 export interface CustomCatalogSnapshot {
   grades: string[];
   gradeDensities: Record<string, number>;
   shapes: string[];
   shapeDims: Record<string, DimensionField[]>;
+  shapeFormulas?: Record<string, string>;
   units?: string[];
   gradeDisplayNames?: Record<string, string>;
   shapeDisplayNames?: Record<string, string>;
@@ -574,6 +620,7 @@ export function getCustomCatalogSnapshot(): CustomCatalogSnapshot {
     gradeDensities: loadCustomGradeDensitiesMap(),
     shapes: sortCatalogItems(readStringList(CUSTOM_SHAPES_KEY)),
     shapeDims: loadCustomShapeDimsMap(),
+    shapeFormulas: loadCustomShapeFormulasMap(),
     units: sortCatalogItems(readStringList(CUSTOM_UNITS_KEY)),
     gradeDisplayNames: loadGradeDisplayNamesMap(),
     shapeDisplayNames: loadShapeDisplayNamesMap(),
@@ -625,6 +672,7 @@ export function getFullCatalogSnapshot(): CustomCatalogSnapshot {
     gradeDensities,
     shapes,
     shapeDims,
+    shapeFormulas: loadCustomShapeFormulasMap(),
     units,
     gradeDisplayNames: loadGradeDisplayNamesMap(),
     shapeDisplayNames: loadShapeDisplayNamesMap(),
@@ -701,6 +749,18 @@ export function mergeCustomCatalogSnapshot(remote: CustomCatalogSnapshot): {
     window.localStorage.setItem(CUSTOM_SHAPE_DIMS_KEY, JSON.stringify(nextDims));
   } catch {
     // Ignore storage errors
+  }
+
+  if (remote.shapeFormulas && typeof remote.shapeFormulas === 'object') {
+    const localFormulas = loadCustomShapeFormulasMap();
+    const mergedFormulas: Record<string, string> = { ...localFormulas };
+    for (const [k, v] of Object.entries(remote.shapeFormulas)) {
+      const nk = normalizeShapeKey(k);
+      if (nk && typeof v === 'string' && v.trim() && !mergedFormulas[nk]) {
+        mergedFormulas[nk] = v.trim();
+      }
+    }
+    saveStringMap(CUSTOM_SHAPE_FORMULAS_KEY, mergedFormulas);
   }
 
   const defaultUnitSet = new Set(DEFAULT_MATERIAL_UNITS.map((u) => u.toLocaleLowerCase('vi')));
@@ -934,6 +994,7 @@ export function deleteMaterialShape(shape: string): string[] {
   if (!isBuiltIn) {
     saveCustomShapeDims(shape, []);
   }
+  deleteCustomShapeFormula(shape);
   saveShapeDisplayName(shape, '');
   saveShapeDefaultUnit(shape, '');
   deleteShapeDimDisplayNames(shape);
@@ -945,7 +1006,8 @@ export function addCustomMaterialShape(
   raw: string,
   customFields?: DimensionField[],
   displayName?: string,
-  defaultUnit?: string
+  defaultUnit?: string,
+  weightFormula?: string
 ): string[] {
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -970,6 +1032,93 @@ export function addCustomMaterialShape(
   }
   if (defaultUnit !== undefined) {
     saveShapeDefaultUnit(trimmed, defaultUnit);
+  }
+  if (weightFormula !== undefined) {
+    saveCustomShapeFormula(trimmed, weightFormula);
+  }
+  return loadMaterialShapes();
+}
+
+export interface CustomShapeEditorData {
+  name: string;
+  isBuiltIn: boolean;
+  displayName: string;
+  defaultUnit: string;
+  weightFormula: string;
+  fields: Array<{ id: string; label: string; title: string; displayName: string }>;
+}
+
+/**
+ * Lists user-added material shapes and any built-in shape that has a custom weight formula
+ * so the user can edit their dimension symbols and formulas from the "Sửa" tab.
+ */
+export function loadEditableCustomShapes(): string[] {
+  const defaultSet = new Set(DEFAULT_MATERIAL_SHAPES.map((s) => normalizeShapeKey(s)));
+  const formulasMap = loadCustomShapeFormulasMap();
+  return loadMaterialShapes().filter((shape) => {
+    const nk = normalizeShapeKey(shape);
+    return !defaultSet.has(nk) || Boolean(formulasMap[nk]?.trim());
+  });
+}
+
+export function loadCustomShapeEditorData(shape: string): CustomShapeEditorData {
+  const nk = normalizeShapeKey(shape);
+  const isBuiltIn = DEFAULT_MATERIAL_SHAPES.some((s) => normalizeShapeKey(s) === nk);
+  const displayNamesMap = loadShapeDisplayNamesMap();
+  const dimDisplayMap = loadDimDisplayNamesMap();
+  const fields = getDimensionFieldsForShape(shape).map((f, idx) => {
+    const scopedKey = buildShapeDimDisplayKey(shape, f.key || f.label);
+    const dimDisplayName = dimDisplayMap[scopedKey] ?? '';
+    return {
+      id: `edit-field-${nk}-${idx}-${f.label}`,
+      label: f.label,
+      title: f.title,
+      displayName: dimDisplayName,
+    };
+  });
+  return {
+    name: shape,
+    isBuiltIn,
+    displayName: displayNamesMap[nk] ?? '',
+    defaultUnit: getDefaultUnitForShape(shape),
+    weightFormula: getCustomShapeFormula(shape),
+    fields,
+  };
+}
+
+export function updateCustomMaterialShape(params: {
+  shape: string;
+  fields?: Array<{ key: string; label: string; title: string; displayName: string }>;
+  displayName?: string;
+  defaultUnit?: string;
+  weightFormula?: string;
+}): string[] {
+  const { shape, fields, displayName, defaultUnit, weightFormula } = params;
+  const trimmed = shape.trim();
+  if (!trimmed) return loadMaterialShapes();
+  const nk = normalizeShapeKey(trimmed);
+  const isBuiltIn = DEFAULT_MATERIAL_SHAPES.some((s) => normalizeShapeKey(s) === nk);
+
+  if (displayName !== undefined) {
+    saveShapeDisplayName(trimmed, displayName);
+  }
+  if (defaultUnit !== undefined) {
+    saveShapeDefaultUnit(trimmed, defaultUnit);
+  }
+  if (weightFormula !== undefined) {
+    saveCustomShapeFormula(trimmed, weightFormula);
+  }
+  if (fields !== undefined && !isBuiltIn) {
+    saveCustomShapeDims(
+      trimmed,
+      fields.map(({ key, label, title }) => ({ key, label, title }))
+    );
+    deleteShapeDimDisplayNames(trimmed);
+    for (const f of fields) {
+      if (f.displayName.length > 0) {
+        saveDimDisplayName(buildShapeDimDisplayKey(trimmed, f.label), f.displayName);
+      }
+    }
   }
   return loadMaterialShapes();
 }
@@ -1015,6 +1164,13 @@ const PIPE_FIELDS: DimensionField[] = [
   { key: 'ID', label: 'ID', title: 'Đường kính trong' },
   { key: 'T', label: 'T', title: 'Độ dày thành ống' },
   { key: 'L', label: 'L', title: 'Chiều dài' },
+];
+
+const OVAL_PIPE_FIELDS: DimensionField[] = [
+  { key: 'A', label: 'A', title: 'Chiều rộng phủ bì của ống' },
+  { key: 'B', label: 'B', title: 'Chiều cao phủ bì của ống' },
+  { key: 'T', label: 'T', title: 'Độ dày thành ống' },
+  { key: 'L', label: 'L', title: 'Chiều dài cây ống' },
 ];
 
 const ROUND_BAR_FIELDS: DimensionField[] = [
@@ -1197,6 +1353,9 @@ function getDefaultDimensionFieldsForShape(key: string): DimensionField[] {
       return SHEET_FIELDS;
     case 'ong':
       return PIPE_FIELDS;
+    case 'ong oval (elip)':
+    case 'ong oval (vien nhong)':
+      return OVAL_PIPE_FIELDS;
     case 'lap':
       return ROUND_BAR_FIELDS;
     case 'vuong dac':
@@ -1502,12 +1661,285 @@ export function applyDimensionChangeWithPipeCalc(
   return nextDims;
 }
 
+type FormulaToken =
+  | { type: 'num'; value: number }
+  | { type: 'ident'; value: string }
+  | { type: 'op'; value: '+' | '-' | '*' | '/' | '^' }
+  | { type: 'paren'; value: '(' | ')' }
+  | { type: 'sep' };
+
+function tokenizeWeightFormula(rawExpr: string): FormulaToken[] {
+  const tokens: FormulaToken[] = [];
+  let i = 0;
+  while (i < rawExpr.length) {
+    const ch = rawExpr[i] ?? '';
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (/\d/.test(ch) || (ch === '.' && /\d/.test(rawExpr[i + 1] ?? ''))) {
+      const start = i;
+      while (i < rawExpr.length && /[\d.]/.test(rawExpr[i] ?? '')) i += 1;
+      const num = Number.parseFloat(rawExpr.slice(start, i));
+      if (!Number.isFinite(num)) throw new Error('Số không hợp lệ trong công thức.');
+      tokens.push({ type: 'num', value: num });
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      const start = i;
+      while (i < rawExpr.length && /[A-Za-z0-9_]/.test(rawExpr[i] ?? '')) i += 1;
+      tokens.push({ type: 'ident', value: rawExpr.slice(start, i).toUpperCase() });
+      continue;
+    }
+    if (ch === '+' || ch === '-' || ch === '*' || ch === '/' || ch === '^') {
+      tokens.push({ type: 'op', value: ch });
+      i += 1;
+      continue;
+    }
+    if (ch === '(' || ch === ')') {
+      tokens.push({ type: 'paren', value: ch });
+      i += 1;
+      continue;
+    }
+    if (ch === ',' || ch === ';') {
+      tokens.push({ type: 'sep' });
+      i += 1;
+      continue;
+    }
+    throw new Error(`Ký tự không hợp lệ "${ch}" trong công thức.`);
+  }
+  return tokens;
+}
+
+const WEIGHT_FORMULA_FUNCS = new Set(['PI', 'SQRT', 'ABS', 'POW', 'ROUND', 'MIN', 'MAX']);
+
+function evalWeightFormulaTokens(
+  tokens: FormulaToken[],
+  resolveVar: (name: string) => number | null
+): { value: number | null; missingVar: boolean } {
+  let pos = 0;
+  let missingVar = false;
+  const peek = () => tokens[pos];
+  const consume = () => tokens[pos++];
+
+  const parseExpr = (): number => {
+    let left = parseTerm();
+    while (peek()?.type === 'op' && (peek() as { value: string }).value.match(/^[+-]$/)) {
+      const op = (consume() as { type: 'op'; value: '+' | '-' }).value;
+      const right = parseTerm();
+      left = op === '+' ? left + right : left - right;
+    }
+    return left;
+  };
+
+  const parseTerm = (): number => {
+    let left = parseUnary();
+    while (peek()?.type === 'op' && (peek() as { value: string }).value.match(/^[*/]$/)) {
+      const op = (consume() as { type: 'op'; value: '*' | '/' }).value;
+      const right = parseUnary();
+      if (op === '/') {
+        if (right === 0) {
+          if (missingVar) return 0;
+          throw new Error('Không thể chia cho 0.');
+        }
+        left /= right;
+      } else {
+        left *= right;
+      }
+    }
+    return left;
+  };
+
+  const parseUnary = (): number => {
+    const t = peek();
+    if (t?.type === 'op' && (t.value === '+' || t.value === '-')) {
+      consume();
+      const v = parseUnary();
+      return t.value === '-' ? -v : v;
+    }
+    return parsePower();
+  };
+
+  const parsePower = (): number => {
+    const base = parsePrimary();
+    if (peek()?.type === 'op' && (peek() as { value: string }).value === '^') {
+      consume();
+      const exp = parseUnary();
+      return Math.pow(base, exp);
+    }
+    return base;
+  };
+
+  const parsePrimary = (): number => {
+    const t = peek();
+    if (!t) throw new Error('Công thức chưa đầy đủ.');
+    if (t.type === 'num') {
+      consume();
+      return t.value;
+    }
+    if (t.type === 'paren' && t.value === '(') {
+      consume();
+      const v = parseExpr();
+      const close = consume();
+      if (close?.type !== 'paren' || close.value !== ')') {
+        throw new Error('Thiếu dấu đóng ngoặc ")".');
+      }
+      return v;
+    }
+    if (t.type === 'ident') {
+      consume();
+      const next = peek();
+      if (next?.type === 'paren' && next.value === '(') {
+        const fnName = t.value;
+        consume();
+        const args: number[] = [];
+        if (!(peek()?.type === 'paren' && (peek() as { value: string }).value === ')')) {
+          args.push(parseExpr());
+          while (peek()?.type === 'sep') {
+            consume();
+            args.push(parseExpr());
+          }
+        }
+        const close = consume();
+        if (close?.type !== 'paren' || close.value !== ')') {
+          throw new Error(`Thiếu dấu ")" sau hàm ${fnName}().`);
+        }
+        switch (fnName) {
+          case 'PI':
+            if (args.length !== 0) throw new Error('Hàm PI() không nhận tham số.');
+            return Math.PI;
+          case 'SQRT':
+            if (args.length !== 1) throw new Error('Hàm SQRT(x) cần 1 tham số.');
+            return Math.sqrt(Math.max(0, args[0] ?? 0));
+          case 'ABS':
+            if (args.length !== 1) throw new Error('Hàm ABS(x) cần 1 tham số.');
+            return Math.abs(args[0] ?? 0);
+          case 'POW':
+            if (args.length !== 2) throw new Error('Hàm POW(a, b) cần 2 tham số.');
+            return Math.pow(args[0] ?? 0, args[1] ?? 0);
+          case 'ROUND': {
+            if (args.length < 1 || args.length > 2) throw new Error('Hàm ROUND(x, n) cần 1–2 tham số.');
+            const f = Math.pow(10, Math.trunc(args[1] ?? 0));
+            return Math.round((args[0] ?? 0) * f) / f;
+          }
+          case 'MIN':
+            if (args.length === 0) throw new Error('Hàm MIN() cần ít nhất 1 tham số.');
+            return Math.min(...args);
+          case 'MAX':
+            if (args.length === 0) throw new Error('Hàm MAX() cần ít nhất 1 tham số.');
+            return Math.max(...args);
+          default:
+            throw new Error(`Không hỗ trợ hàm ${fnName}(). Dùng PI(), SQRT(), ABS(), POW(), ROUND(), MIN(), MAX().`);
+        }
+      }
+      if (t.value === 'PI') {
+        throw new Error('Hãy viết PI() theo kiểu hàm Excel (có dấu ngoặc).');
+      }
+      const val = resolveVar(t.value);
+      if (val === null) {
+        missingVar = true;
+        return 0;
+      }
+      return val;
+    }
+    throw new Error('Công thức không hợp lệ.');
+  };
+
+  const result = parseExpr();
+  if (pos < tokens.length) throw new Error('Công thức có phần dư không hợp lệ.');
+  if (missingVar || !Number.isFinite(result)) return { value: null, missingVar };
+  return { value: result, missingVar: false };
+}
+
+function normalizeWeightFormulaExpr(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^=/, '')
+    .replace(/×/g, '*')
+    .replace(/÷/g, '/')
+    .replace(/–|−/g, '-')
+    .trim();
+}
+
+export function validateCustomShapeWeightFormula(
+  formula: string,
+  allowedFieldLabels: readonly string[]
+): string | null {
+  const expr = normalizeWeightFormulaExpr(formula);
+  if (!expr) return null;
+  const allowedVars = new Set(['KLR', ...allowedFieldLabels.map((l) => l.trim().toUpperCase())]);
+  try {
+    const tokens = tokenizeWeightFormula(expr);
+    if (tokens.length === 0) return null;
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok?.type !== 'ident') continue;
+      const next = tokens[i + 1];
+      const isCall = next?.type === 'paren' && next.value === '(';
+      if (isCall) {
+        if (!WEIGHT_FORMULA_FUNCS.has(tok.value)) {
+          return `Không hỗ trợ hàm ${tok.value}().`;
+        }
+      } else if (tok.value === 'PI') {
+        return 'Hãy viết PI() theo kiểu hàm Excel (có dấu ngoặc).';
+      } else if (!allowedVars.has(tok.value)) {
+        return `Biến "${tok.value}" chưa khớp với ký hiệu ô kích thước nào (hoặc KLR).`;
+      }
+    }
+    evalWeightFormulaTokens(tokens, () => 1);
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : 'Công thức không hợp lệ.';
+  }
+}
+
+export function evaluateCustomShapeWeightFormula(
+  formula: string,
+  dims: Record<string, string>,
+  densityInput?: string | number
+): number | null {
+  const expr = normalizeWeightFormulaExpr(formula);
+  if (!expr) return null;
+  const dimLookup = new Map<string, number>();
+  for (const [k, v] of Object.entries(dims)) {
+    const num = parseDimNumber(v);
+    if (num !== null) {
+      dimLookup.set(k.trim().toUpperCase(), num);
+    }
+  }
+  const klr = parseDimNumber(densityInput);
+  try {
+    const tokens = tokenizeWeightFormula(expr);
+    if (tokens.length === 0) return null;
+    const { value, missingVar } = evalWeightFormulaTokens(tokens, (name) => {
+      if (name === 'KLR') return klr;
+      return dimLookup.get(name) ?? null;
+    });
+    if (missingVar || value === null || !Number.isFinite(value) || value <= 0) {
+      return null;
+    }
+    return value;
+  } catch {
+    return null;
+  }
+}
+
 export function computePieceWeightKg(
   shape?: string,
   dims?: Record<string, string>,
   densityInput?: string | number
 ): { weightKg: number | null; unit: 'kg/PCS' | 'kg/m' | null } {
   if (!shape || !dims) return { weightKg: null, unit: null };
+
+  // Custom formula saved for this shape runs directly (no implicit KLR / 1,000,000)
+  const customFormula = getCustomShapeFormula(shape);
+  if (customFormula) {
+    const computed = evaluateCustomShapeWeightFormula(customFormula, dims, densityInput);
+    return computed !== null
+      ? { weightKg: computed, unit: 'kg/PCS' }
+      : { weightKg: null, unit: null };
+  }
+
   const klr = parseDimNumber(densityInput);
   if (klr === null) return { weightKg: null, unit: null };
 
@@ -1536,6 +1968,38 @@ export function computePieceWeightKg(
       const L = dVal('L');
       if (OD && T && L && OD > T) {
         volumeMm3 = Math.PI * (OD - T) * T * L;
+      }
+      break;
+    }
+    case 'ong oval (elip)': {
+      const A = dVal('A');
+      const B = dVal('B');
+      const T = dVal('T');
+      const L = dVal('L');
+      if (A && B && T && L) {
+        const aOut = A / 2;
+        const bOut = B / 2;
+        const aIn = Math.max(0, aOut - T);
+        const bIn = Math.max(0, bOut - T);
+        volumeMm3 = Math.PI * (aOut * bOut - aIn * bIn) * L;
+      }
+      break;
+    }
+    case 'ong oval (vien nhong)': {
+      const A = dVal('A');
+      const B = dVal('B');
+      const T = dVal('T');
+      const L = dVal('L');
+      if (A && B && T && L) {
+        const major = Math.max(A, B);
+        const minor = Math.min(A, B);
+        const outerRect = (major - minor) * minor;
+        const outerCircle = Math.PI * (minor / 2) * (minor / 2);
+        const innerMinor = Math.max(0, minor - 2 * T);
+        const innerMajor = Math.max(0, major - 2 * T);
+        const innerRect = innerMinor > 0 ? (innerMajor - innerMinor) * innerMinor : 0;
+        const innerCircle = Math.PI * (innerMinor / 2) * (innerMinor / 2);
+        volumeMm3 = (outerRect + outerCircle - (innerRect + innerCircle)) * L;
       }
       break;
     }

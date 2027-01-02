@@ -177,7 +177,7 @@ export function BusinessResultForm({
 
         <div className="sm:col-span-1 lg:col-span-1">
           <label htmlFor="res-customer-folder" className="block text-xs font-medium text-[#556877]">
-            Thư mục Khách hàng (Cột K)
+            Thư mục Khách hàng
           </label>
           <input
             id="res-customer-folder"

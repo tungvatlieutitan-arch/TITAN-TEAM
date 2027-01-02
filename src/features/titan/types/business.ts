@@ -295,6 +295,8 @@ export interface HdnSourceQuoteLink {
   isPrimary?: boolean;
   customerName?: string;
   customerTaxCode?: string;
+  sourceBbgnBatchId?: string;
+  sourceBbgnNumber?: string;
   referenceItems?: QuotationItem[];
 }
 
@@ -328,6 +330,8 @@ export interface HdnDraft {
   sourceArchivedId?: string;
   sourceRowNumber?: number;
   sourceSheetUrl?: string;
+  sourceBbgnBatchId?: string;
+  sourceBbgnNumber?: string;
   /** Multi-BG links when one HĐN combines multiple Báo giá (first entry is primary storage row) */
   sourceQuotes?: HdnSourceQuoteLink[];
   /** Read-only snapshot of original Báo giá items for reference while editing invoice lines */
@@ -362,6 +366,8 @@ export interface ArchivedHdn {
   sourceQuoteKey?: string;
   sourceQuoteNumber?: string;
   sourceArchivedId?: string;
+  sourceBbgnBatchId?: string;
+  sourceBbgnNumber?: string;
   sourceQuotes?: HdnSourceQuoteLink[];
   draft?: HdnDraft;
   isCorrupted?: boolean;

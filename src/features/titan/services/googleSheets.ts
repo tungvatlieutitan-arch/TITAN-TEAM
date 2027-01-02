@@ -2701,6 +2701,7 @@ function parseCatalogJson(raw: string | undefined): CustomCatalogSnapshot {
     const gradeDisplayNames = parseStringMap(obj['gradeDisplayNames'], true);
     const shapeDisplayNames = parseStringMap(obj['shapeDisplayNames'], true);
     const shapeDefaultUnits = parseStringMap(obj['shapeDefaultUnits'], true);
+    const shapeFormulas = parseStringMap(obj['shapeFormulas'], true);
     const dimDisplayNames = parseStringMap(obj['dimDisplayNames'], false);
     const deletedGrades = Array.isArray(obj['deletedGrades'])
       ? (obj['deletedGrades'] as unknown[]).filter((x): x is string => typeof x === 'string')
@@ -2714,6 +2715,7 @@ function parseCatalogJson(raw: string | undefined): CustomCatalogSnapshot {
       gradeDensities,
       shapes,
       shapeDims,
+      ...(shapeFormulas ? { shapeFormulas } : {}),
       units,
       ...(gradeDisplayNames ? { gradeDisplayNames } : {}),
       ...(shapeDisplayNames ? { shapeDisplayNames } : {}),

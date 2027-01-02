@@ -4,6 +4,7 @@ import { AlertTriangle, X } from 'lucide-react';
 import { BbgnTab } from './components/BbgnTab';
 import { CompanyCodeModal } from './components/CompanyCodeModal';
 import { ConfirmModal } from './components/ConfirmModal';
+import { CustomerFolderModal } from './components/CustomerFolderModal';
 import { DnttTab, DEFAULT_DNTT_ACTION_TEXT } from './components/dntt/DnttTab';
 import { ExportedFilePreviewModal } from './components/ExportedFilePreviewModal';
 import { HdnTab } from './components/hdn/HdnTab';
@@ -40,8 +41,9 @@ import {
   ensureDirectoryWritePermission,
   getCustomerSubfolderIfExists,
   getStoredExportDirHandle,
+  isAbsoluteOsPath,
   pickExportDirectory,
-  sanitizeFolderName,
+  splitRelativeFolderSegments,
   triggerBrowserDownload,
   writeBlobToDirectory,
 } from './services/saveFolder';
@@ -651,7 +653,30 @@ export default function App() {
     rootHandle: FileSystemDirectoryHandle;
     resolve: (saved: boolean) => void;
   } | null>(null);
+  const [customerFolderPrompt, setCustomerFolderPrompt] = useState<{
+    customer: SavedCustomer | null;
+    companyName: string;
+    taxCode: string;
+    initialValue: string;
+    title: string;
+    description: string;
+    confirmLabel: string;
+    secondaryActionLabel?: string;
+    onSecondaryAction?: () => void;
+    busy: boolean;
+    error: string | null;
+    onConfirm: (folderName: string) => void | Promise<void>;
+    onCancel?: () => void;
+  } | null>(null);
   const lastExportSavedPathRef = useRef<string | null>(null);
+  const lastExportActualFileNameRef = useRef<string | null>(null);
+  const [lastExportSavedPath, setLastExportSavedPath] = useState<string | null>(null);
+  const [lastExportCustomerFolder, setLastExportCustomerFolder] = useState<string | null>(null);
+  const activeExportDocRef = useRef<{
+    customerId: string | null;
+    taxCode: string;
+    companyName: string;
+  } | null>(null);
 
   const [sheetUrl, setSheetUrl] = useState<string>(() => loadGoogleSheetUrl());
   const [selectedSheetTab, setSelectedSheetTab] = useState<string>(() => loadGoogleSheetTab());
@@ -937,6 +962,28 @@ export default function App() {
     bbgnDefaults,
     hdnDefaults,
   ]);
+
+  const missingGoogleSheetLinks = useMemo(() => {
+    const missing: string[] = [];
+    if (!systemConfigSheetUrl.trim()) missing.push('Cấu hình hệ thống');
+    if (!sheetUrl.trim()) missing.push('Danh sách Khách hàng');
+    const hasUnifiedOrLegacyPair =
+      Boolean(unifiedDataSheetUrl.trim()) ||
+      (Boolean(quotationSheetUrl.trim()) && Boolean(historyStoreSheetUrl.trim()));
+    if (!hasUnifiedOrLegacyPair) missing.push('Dữ liệu Báo giá, Hạng mục & Đơn hàng');
+    return missing;
+  }, [
+    systemConfigSheetUrl,
+    sheetUrl,
+    unifiedDataSheetUrl,
+    quotationSheetUrl,
+    historyStoreSheetUrl,
+  ]);
+
+  const missingLinksMessage =
+    missingGoogleSheetLinks.length > 0
+      ? `Thiếu liên kết Google Sheet (${missingGoogleSheetLinks.join(', ')}). Hệ thống tạm khóa các thao tác lưu và xóa dữ liệu — vui lòng vào CÀI ĐẶT để liên kết đầy đủ.`
+      : '';
 
   useEffect(() => {
     savePdfExportPrefs({ fitToPages: fitPdfToPages, targetPages: targetPdfPages });
@@ -2564,6 +2611,15 @@ export default function App() {
         localMatch?.sourceQuoteKey ||
         (!isStandalone ? `${q.quoteDate}||${q.quoteNumber.trim().toLocaleUpperCase('vi')}` : '');
 
+      const sourceBbgnBatchId =
+        resolvedDraft?.sourceBbgnBatchId ||
+        sourceQuotes?.find((sq) => sq.sourceBbgnBatchId)?.sourceBbgnBatchId ||
+        localMatch?.sourceBbgnBatchId;
+      const sourceBbgnNumber =
+        resolvedDraft?.sourceBbgnNumber ||
+        sourceQuotes?.find((sq) => sq.sourceBbgnNumber)?.sourceBbgnNumber ||
+        localMatch?.sourceBbgnNumber;
+
       out.push({
         id: hdnId,
         ...(q.rowNumber !== undefined ? { rowNumber: q.rowNumber } : {}),
@@ -2581,6 +2637,8 @@ export default function App() {
         primaryRowId: rawId,
         ...(sourceQuoteNumber ? { sourceQuoteNumber } : {}),
         ...(sourceQuoteKey ? { sourceQuoteKey } : {}),
+        ...(sourceBbgnBatchId ? { sourceBbgnBatchId } : {}),
+        ...(sourceBbgnNumber ? { sourceBbgnNumber } : {}),
         ...(!isStandalone ? { sourceArchivedId: q.id } : {}),
         ...(sourceQuotes ? { sourceQuotes } : {}),
         ...(resolvedDraft ? { draft: resolvedDraft } : {}),
@@ -3533,6 +3591,10 @@ export default function App() {
     input: Omit<SavedCustomer, 'id' | 'rowNumber'>,
     options?: { overwriteRowNumber?: number }
   ): Promise<SaveCustomerResult> {
+    if (missingLinksMessage) {
+      setSheetSyncError(missingLinksMessage);
+      return { status: 'error', message: missingLinksMessage };
+    }
     if (!accessToken || !sheetUrl) {
       const existingLocal = customers.find((c) => isSameTaxCode(c.taxCode, input.taxCode));
       if (existingLocal && !options?.overwriteRowNumber) {
@@ -3660,6 +3722,10 @@ export default function App() {
   }
 
   async function handleDeleteCustomer(customer: SavedCustomer): Promise<boolean> {
+    if (missingLinksMessage) {
+      setSheetSyncError(missingLinksMessage);
+      return false;
+    }
     if (accessToken && sheetMeta && customer.id.startsWith('gs-')) {
       setIsSyncingSheet(true);
       setSheetSyncError(null);
@@ -4029,7 +4095,9 @@ export default function App() {
     setIsExportingPdf(true);
     setPdfStatus(null);
     lastExportSavedPathRef.current = null;
-    const customerFolderName = resolveCustomerFolderForDoc({
+    lastExportActualFileNameRef.current = null;
+    setLastExportSavedPath(null);
+    const activeDocInfo = {
       customerId: isDntt
         ? dnttDraft.customerId
         : isHdn
@@ -4051,7 +4119,10 @@ export default function App() {
           : isBbgn
             ? bbgnDraft.customerName
             : quoteDraft.customerName,
-    });
+    };
+    activeExportDocRef.current = activeDocInfo;
+    const customerFolderInfo = resolveCustomerFolderInfoForDoc(activeDocInfo);
+    setLastExportCustomerFolder(customerFolderInfo.normalizedFolder || customerFolderInfo.rawFolder || null);
     try {
       const fileName = await exportElementToA4Pdf(targetEl, docNumber, {
         pageBreakPositionsPx: breaksPx,
@@ -4061,7 +4132,7 @@ export default function App() {
         ...(exportRootHandle
           ? {
               customSave: (blob, name) =>
-                saveExportedBlobWithFolder(blob, name, customerFolderName),
+                saveExportedBlobWithFolder(blob, name, activeDocInfo),
             }
           : {}),
         onExported: (preview) =>
@@ -4069,9 +4140,11 @@ export default function App() {
             if (prev?.fileUrl.startsWith('blob:') && prev.fileUrl !== preview.fileUrl) {
               URL.revokeObjectURL(prev.fileUrl);
             }
-            return preview;
+            const actualName = lastExportActualFileNameRef.current;
+            return actualName ? { ...preview, fileName: actualName } : preview;
           }),
       });
+      const finalFileName = lastExportActualFileNameRef.current || fileName;
       const validBreaks = breaksPx.filter((b) => b > 10 && b < effectiveHeight - 8);
       const totalPages = validBreaks.length + 1;
       const exportedLabel =
@@ -4083,9 +4156,11 @@ export default function App() {
       const savedLocationNote = lastExportSavedPathRef.current
         ? ` → ${lastExportSavedPathRef.current}`
         : '';
+      const renamedNote =
+        finalFileName !== fileName ? ' (đã tự thêm đuôi số do file cũ đang bận/đổi trạng thái)' : '';
       setPdfStatus({
         kind: 'success',
-        text: `Đã xuất file "${fileName}" (${exportedLabel})${savedLocationNote}.`,
+        text: `Đã xuất file "${finalFileName}" (${exportedLabel})${savedLocationNote}${renamedNote}.`,
       });
     } catch (err) {
       setPdfStatus({
@@ -4100,12 +4175,12 @@ export default function App() {
     }
   }
 
-  function resolveCustomerFolderForDoc(info: {
+  function findCustomerForDoc(info: {
     customerId?: string | null;
     taxCode?: string;
     companyName?: string;
-  }): string {
-    const matched =
+  }): SavedCustomer | undefined {
+    return (
       (info.customerId ? customers.find((c) => c.id === info.customerId) : undefined) ??
       (info.taxCode?.trim()
         ? customers.find((c) => isSameTaxCode(c.taxCode, info.taxCode ?? ''))
@@ -4116,44 +4191,244 @@ export default function App() {
               c.companyName.trim().toLocaleLowerCase('vi') ===
               (info.companyName ?? '').trim().toLocaleLowerCase('vi')
           )
-        : undefined);
-    return sanitizeFolderName(matched?.customerFolder ?? '');
+        : undefined)
+    );
   }
 
-  async function saveExportedBlobWithFolder(
-    blob: Blob,
+  function resolveCustomerFolderInfoForDoc(info: {
+    customerId?: string | null;
+    taxCode?: string;
+    companyName?: string;
+  }): {
+    customer: SavedCustomer | undefined;
+    rawFolder: string;
+    normalizedFolder: string;
+    isAbsolutePath: boolean;
+  } {
+    const customer = findCustomerForDoc(info);
+    const rawFolder = (customer?.customerFolder ?? '').trim();
+    const isAbs = Boolean(rawFolder && isAbsoluteOsPath(rawFolder));
+    const segments = rawFolder && !isAbs ? splitRelativeFolderSegments(rawFolder) : [];
+    return {
+      customer,
+      rawFolder,
+      normalizedFolder: segments.join('\\'),
+      isAbsolutePath: isAbs,
+    };
+  }
+
+  function setSavedExportPath(path: string | null) {
+    lastExportSavedPathRef.current = path;
+    setLastExportSavedPath(path);
+  }
+
+  async function persistCustomerFolderForCustomer(
+    customer: SavedCustomer,
+    folderName: string
+  ): Promise<{ ok: true } | { ok: false; error: string }> {
+    const cleaned = splitRelativeFolderSegments(folderName).join('\\');
+    if (!cleaned) {
+      return {
+        ok: false,
+        error: 'Tên thư mục không hợp lệ.',
+      };
+    }
+    const updatedCustomer: SavedCustomer = { ...customer, customerFolder: cleaned };
+    if (customer.id.startsWith('gs-') && accessToken && sheetUrl && customer.rowNumber) {
+      const result = await handleSaveCustomer(
+        {
+          dateAdded: customer.dateAdded || formatTodayVi(),
+          addedBy: customer.addedBy || googleUser?.email || 'titan',
+          taxCode: customer.taxCode,
+          companyName: customer.companyName,
+          address: customer.address,
+          phone: customer.phone,
+          email: customer.email,
+          status: customer.status || 'NNT đang hoạt động',
+          customerFolder: cleaned,
+          ...(customer.companyCode !== undefined ? { companyCode: customer.companyCode } : {}),
+          ...(customer.bbgnDeliveryInfo !== undefined
+            ? { bbgnDeliveryInfo: customer.bbgnDeliveryInfo }
+            : {}),
+          ...(customer.firstBbgnDate !== undefined
+            ? { firstBbgnDate: customer.firstBbgnDate }
+            : {}),
+        },
+        { overwriteRowNumber: customer.rowNumber }
+      );
+      if (result.status === 'error') {
+        return { ok: false, error: result.message };
+      }
+      return { ok: true };
+    }
+    const nextList = customers.map((item) => (item.id === customer.id ? updatedCustomer : item));
+    setCustomers(nextList);
+    saveCustomersToStorage(nextList, { skipLocalStorage: Boolean(sheetUrl.trim()) });
+    return { ok: true };
+  }
+
+  function openChangeCustomerFolderPrompt(docInfo: {
+    customerId?: string | null;
+    taxCode?: string;
+    companyName?: string;
+  }) {
+    const info = resolveCustomerFolderInfoForDoc(docInfo);
+    setCustomerFolderPrompt({
+      customer: info.customer ?? null,
+      companyName: info.customer?.companyName || docInfo.companyName || '',
+      taxCode: info.customer?.taxCode || docInfo.taxCode || '',
+      initialValue: info.isAbsolutePath ? '' : info.normalizedFolder || info.rawFolder,
+      title: 'Đổi Thư mục Khách hàng',
+      description: info.customer
+        ? 'Nhập tên thư mục con mới nằm trong thư mục lưu trữ gốc. Hệ thống sẽ cập nhật lại thông tin khách hàng và dùng cho lần xuất tiếp theo.'
+        : 'Khách hàng này chưa lưu trong danh sách. Tên thư mục bạn nhập sẽ dùng để lưu file cho lần xuất tiếp theo.',
+      confirmLabel: 'Lưu thư mục',
+      busy: false,
+      error: info.isAbsolutePath
+        ? 'Giá trị cũ đang là đường dẫn đầy đủ (VD: D:\\...). Vui lòng nhập chỉ tên thư mục con (VD: CIMEC_071).'
+        : null,
+      onConfirm: async (newFolder) => {
+        if (info.customer) {
+          setCustomerFolderPrompt((prev) => (prev ? { ...prev, busy: true, error: null } : prev));
+          const res = await persistCustomerFolderForCustomer(info.customer, newFolder);
+          if (!res.ok) {
+            setCustomerFolderPrompt((prev) =>
+              prev ? { ...prev, busy: false, error: res.error } : prev
+            );
+            return;
+          }
+        }
+        setLastExportCustomerFolder(newFolder);
+        setCustomerFolderPrompt(null);
+        setPdfStatus({
+          kind: 'success',
+          text: `Đã cập nhật Thư mục Khách hàng thành "${newFolder}".`,
+        });
+      },
+    });
+  }
+
+  async function saveToSubfolderOrPromptCreate(
+    rootHandle: FileSystemDirectoryHandle,
+    folderName: string,
     fileName: string,
-    customerFolderName: string
+    blob: Blob
   ): Promise<boolean> {
-    if (!exportRootHandle) {
-      triggerBrowserDownload(blob, fileName);
-      return true;
-    }
-    const granted = await ensureDirectoryWritePermission(exportRootHandle, true);
-    if (!granted) {
-      triggerBrowserDownload(blob, fileName);
-      lastExportSavedPathRef.current = 'Downloads (chưa cấp quyền thư mục)';
-      return true;
-    }
-    if (!customerFolderName) {
-      await writeBlobToDirectory(exportRootHandle, fileName, blob);
-      lastExportSavedPathRef.current = exportRootHandle.name;
-      return true;
-    }
-    const existingSub = await getCustomerSubfolderIfExists(exportRootHandle, customerFolderName);
+    const existingSub = await getCustomerSubfolderIfExists(rootHandle, folderName);
     if (existingSub) {
-      await writeBlobToDirectory(existingSub, fileName, blob);
-      lastExportSavedPathRef.current = `${exportRootHandle.name}\\${customerFolderName}`;
+      const savedName = await writeBlobToDirectory(existingSub, fileName, blob);
+      lastExportActualFileNameRef.current = savedName;
+      setSavedExportPath(`${rootHandle.name}\\${folderName}`);
+      setLastExportCustomerFolder(folderName);
       return true;
     }
     return new Promise<boolean>((resolve) => {
       setMissingFolderConfirm({
         fileName,
-        folderName: customerFolderName,
-        rootName: exportRootHandle.name,
+        folderName,
+        rootName: rootHandle.name,
         blob,
-        rootHandle: exportRootHandle,
+        rootHandle,
         resolve,
+      });
+    });
+  }
+
+  async function saveExportedBlobWithFolder(
+    blob: Blob,
+    fileName: string,
+    docInfo: {
+      customerId?: string | null;
+      taxCode?: string;
+      companyName?: string;
+    }
+  ): Promise<boolean> {
+    if (!exportRootHandle) {
+      triggerBrowserDownload(blob, fileName);
+      lastExportActualFileNameRef.current = fileName;
+      setSavedExportPath(null);
+      return true;
+    }
+    const granted = await ensureDirectoryWritePermission(exportRootHandle, true);
+    if (!granted) {
+      triggerBrowserDownload(blob, fileName);
+      lastExportActualFileNameRef.current = fileName;
+      setSavedExportPath('Downloads (chưa cấp quyền thư mục)');
+      return true;
+    }
+    const folderInfo = resolveCustomerFolderInfoForDoc(docInfo);
+    if (folderInfo.normalizedFolder) {
+      return saveToSubfolderOrPromptCreate(
+        exportRootHandle,
+        folderInfo.normalizedFolder,
+        fileName,
+        blob
+      );
+    }
+    // Never silently save to root when Thư mục Khách hàng is missing or invalid (e.g. full OS path)
+    return new Promise<boolean>((resolve) => {
+      setCustomerFolderPrompt({
+        customer: folderInfo.customer ?? null,
+        companyName: folderInfo.customer?.companyName || docInfo.companyName || '',
+        taxCode: folderInfo.customer?.taxCode || docInfo.taxCode || '',
+        initialValue: '',
+        title: folderInfo.isAbsolutePath
+          ? 'Cấp lại tên Thư mục Khách hàng'
+          : 'Chưa có Thư mục Khách hàng',
+        description: folderInfo.isAbsolutePath
+          ? `Khách hàng đang lưu đường dẫn đầy đủ ("${folderInfo.rawFolder}"). Trình duyệt chỉ ghép được tên thư mục con nằm bên trong "${exportRootHandle.name}". Vui lòng nhập lại tên thư mục con để lưu và xuất file.`
+          : `Khách hàng này chưa được cấp Thư mục Khách hàng. Vui lòng nhập tên thư mục con nằm trong "${exportRootHandle.name}" để hệ thống lưu lại và xuất file vào đúng chỗ.`,
+        confirmLabel: 'Lưu & Xuất file',
+        secondaryActionLabel: 'Lưu tạm thư mục gốc',
+        busy: false,
+        error: null,
+        onSecondaryAction: () => {
+          setCustomerFolderPrompt(null);
+          void writeBlobToDirectory(exportRootHandle, fileName, blob)
+            .then((savedName) => {
+              lastExportActualFileNameRef.current = savedName;
+              setSavedExportPath(exportRootHandle.name);
+              resolve(true);
+            })
+            .catch(() => {
+              triggerBrowserDownload(blob, fileName);
+              lastExportActualFileNameRef.current = fileName;
+              setSavedExportPath('Downloads (lỗi ghi thư mục)');
+              resolve(true);
+            });
+        },
+        onCancel: () => {
+          setCustomerFolderPrompt(null);
+          resolve(false);
+        },
+        onConfirm: async (enteredFolder) => {
+          if (folderInfo.customer) {
+            setCustomerFolderPrompt((prev) => (prev ? { ...prev, busy: true, error: null } : prev));
+            const res = await persistCustomerFolderForCustomer(folderInfo.customer, enteredFolder);
+            if (!res.ok) {
+              setCustomerFolderPrompt((prev) =>
+                prev ? { ...prev, busy: false, error: res.error } : prev
+              );
+              return;
+            }
+          }
+          setLastExportCustomerFolder(enteredFolder);
+          setCustomerFolderPrompt(null);
+          try {
+            const ok = await saveToSubfolderOrPromptCreate(
+              exportRootHandle,
+              enteredFolder,
+              fileName,
+              blob
+            );
+            resolve(ok);
+          } catch {
+            triggerBrowserDownload(blob, fileName);
+            lastExportActualFileNameRef.current = fileName;
+            setSavedExportPath('Downloads (lỗi ghi thư mục)');
+            resolve(true);
+          }
+        },
       });
     });
   }
@@ -4175,18 +4450,23 @@ export default function App() {
     setIsExportingImage(true);
     setPdfStatus(null);
     lastExportSavedPathRef.current = null;
-    const customerFolderName = resolveCustomerFolderForDoc({
+    lastExportActualFileNameRef.current = null;
+    setLastExportSavedPath(null);
+    const hdnDocInfo = {
       customerId: hdnDraft.customerId,
       taxCode: hdnDraft.customerTaxCode,
       companyName: hdnDraft.customerName,
-    });
+    };
+    activeExportDocRef.current = hdnDocInfo;
+    const hdnFolderInfo = resolveCustomerFolderInfoForDoc(hdnDocInfo);
+    setLastExportCustomerFolder(hdnFolderInfo.normalizedFolder || hdnFolderInfo.rawFolder || null);
     try {
       const fileName = await exportElementToPngImage(targetEl, docNumber, {
         filePrefix: 'HDN_',
         ...(exportRootHandle
           ? {
               customSave: (blob, name) =>
-                saveExportedBlobWithFolder(blob, name, customerFolderName),
+                saveExportedBlobWithFolder(blob, name, hdnDocInfo),
             }
           : {}),
         onExported: (preview) =>
@@ -4194,15 +4474,17 @@ export default function App() {
             if (prev?.fileUrl.startsWith('blob:') && prev.fileUrl !== preview.fileUrl) {
               URL.revokeObjectURL(prev.fileUrl);
             }
-            return preview;
+            const actualName = lastExportActualFileNameRef.current;
+            return actualName ? { ...preview, fileName: actualName } : preview;
           }),
       });
+      const finalFileName = lastExportActualFileNameRef.current || fileName;
       const savedLocationNote = lastExportSavedPathRef.current
         ? ` → ${lastExportSavedPathRef.current}`
         : '';
       setPdfStatus({
         kind: 'success',
-        text: `Đã xuất file ảnh "${fileName}"${savedLocationNote}.`,
+        text: `Đã xuất file ảnh "${finalFileName}"${savedLocationNote}.`,
       });
     } catch (err) {
       setPdfStatus({
@@ -4681,6 +4963,10 @@ export default function App() {
     draftOverride?: BbgnDraft,
     saveOptions?: { allowOverwriteNewer?: boolean }
   ): Promise<boolean> {
+    if (missingLinksMessage) {
+      setBbgnStatus({ kind: 'error', text: missingLinksMessage });
+      return false;
+    }
     const activeDraft = draftOverride ?? bbgnDraft;
     const isCurrentDraft = !draftOverride;
     const nowIso = new Date().toISOString();
@@ -5369,6 +5655,10 @@ export default function App() {
   }
 
   async function handleDeleteSavedBbgn(id: string) {
+    if (missingLinksMessage) {
+      setBbgnStatus({ kind: 'error', text: missingLinksMessage });
+      return;
+    }
     const targetRec =
       mergedSavedBbgns.find((r) => r.id === id) ?? savedBbgns.find((r) => r.id === id);
     const nextList = savedBbgns.filter((r) => r.id !== id);
@@ -5384,7 +5674,19 @@ export default function App() {
       targetRec?.sourceArchivedId && targetRec.sourceArchivedId.startsWith('bbgn|')
         ? targetRec.sourceArchivedId
         : rawId;
-    const sheetUrl = (targetRec?.sourceSheetUrl || historyStoreSheetUrl).trim();
+    const isLookupStandalone =
+      (id.startsWith('lookup-') ||
+        historyLookupQuotesRef.current.some(
+          (q) => q.id === sheetTargetId || q.id === `lookup-${sheetTargetId}`
+        )) &&
+      !archivedQuotesRef.current.some((q) => q.id === sheetTargetId);
+    const sheetUrl = (
+      targetRec?.sourceSheetUrl ||
+      (isLookupStandalone ? historyLookupSheetUrl : historyStoreSheetUrl)
+    ).trim();
+    const storeTabToUse = isLookupStandalone
+      ? historyLookupTab.trim() || historyStoreTab
+      : historyStoreTab;
 
     if (isStandaloneRow && sheetTargetId.startsWith('bbgn|') && accessToken && sheetUrl) {
       setIsSavingBbgn(true);
@@ -5394,7 +5696,7 @@ export default function App() {
           accessToken,
           targetId: sheetTargetId,
           ...(targetRec?.rowNumber !== undefined ? { rowNumber: targetRec.rowNumber } : {}),
-          storeSheetTitle: historyStoreTab,
+          storeSheetTitle: storeTabToUse,
         });
         const nextPrimary = archivedQuotesRef.current.filter((q) => q.id !== sheetTargetId);
         archivedQuotesRef.current = nextPrimary;
@@ -5427,6 +5729,10 @@ export default function App() {
   }
 
   async function handleDeleteArchivedQuote(archived: ArchivedQuotation): Promise<void> {
+    if (missingLinksMessage) {
+      setQuotationHistoryStatus({ kind: 'error', text: missingLinksMessage });
+      return;
+    }
     const isLookup =
       archived.id.startsWith('lookup-') &&
       !archivedQuotesRef.current.some((q) => q.id === archived.id);
@@ -5489,6 +5795,10 @@ export default function App() {
   }
 
   async function handleDeleteBbgnBatch(record: ArchivedBbgn) {
+    if (missingLinksMessage) {
+      setBbgnStatus({ kind: 'error', text: missingLinksMessage });
+      return;
+    }
     const target = resolveBbgnStoreTarget(record.sourceArchivedId, record.sourceSheetUrl);
     const batchId = record.batchId;
 
@@ -5970,6 +6280,10 @@ export default function App() {
     draftOverride?: HdnDraft,
     saveOptions?: { allowOverwriteNewer?: boolean }
   ): Promise<boolean> {
+    if (missingLinksMessage) {
+      setHdnStatus({ kind: 'error', text: missingLinksMessage });
+      return false;
+    }
     const activeDraft = draftOverride ?? hdnDraft;
     const isCurrentDraft = !draftOverride;
     setIsSavingHdn(true);
@@ -6227,6 +6541,16 @@ export default function App() {
       }
 
       const isStandalone = resolvedSourceQuotes.length === 0;
+      const topSourceBbgnBatchId = (
+        draftToSave.sourceBbgnBatchId ||
+        resolvedSourceQuotes.find((sq) => sq.sourceBbgnBatchId)?.sourceBbgnBatchId ||
+        ''
+      ).trim();
+      const topSourceBbgnNumber = (
+        draftToSave.sourceBbgnNumber ||
+        resolvedSourceQuotes.find((sq) => sq.sourceBbgnNumber)?.sourceBbgnNumber ||
+        ''
+      ).trim();
       const record: ArchivedHdn = {
         id,
         updatedAt: nowIso,
@@ -6243,6 +6567,8 @@ export default function App() {
         ...(draftToSave.sourceQuoteNumber
           ? { sourceQuoteNumber: draftToSave.sourceQuoteNumber }
           : {}),
+        ...(topSourceBbgnBatchId ? { sourceBbgnBatchId: topSourceBbgnBatchId } : {}),
+        ...(topSourceBbgnNumber ? { sourceBbgnNumber: topSourceBbgnNumber } : {}),
         ...(draftToSave.sourceArchivedId ? { sourceArchivedId: draftToSave.sourceArchivedId } : {}),
         ...(resolvedSourceQuotes.length > 0 ? { sourceQuotes: resolvedSourceQuotes } : {}),
         draft: draftToSave,
@@ -6653,9 +6979,17 @@ export default function App() {
   }
 
   async function handleDeleteSavedHdn(id: string) {
+    if (missingLinksMessage) {
+      setHdnStatus({ kind: 'error', text: missingLinksMessage });
+      return;
+    }
     const target = mergedSavedHdns.find((r) => r.id === id) ?? savedHdns.find((r) => r.id === id);
+    const cleanTargetId = id.startsWith('lookup-') ? id.slice('lookup-'.length) : id;
+    if (activeHdnEditContextRef.current?.id === id || activeHdnEditContextRef.current?.id === cleanTargetId) {
+      activeHdnEditContextRef.current = null;
+    }
     setSavedHdns((prev) => {
-      const next = prev.filter((r) => r.id !== id);
+      const next = prev.filter((r) => r.id !== id && r.id !== cleanTargetId);
       saveArchivedHdnsToStorage(next, MAX_LOCAL_ARCHIVED_HDNS);
       return next;
     });
@@ -6663,7 +6997,7 @@ export default function App() {
     const clearLocalQuoteHdn = (targetId: string) => {
       const cleanId = targetId.startsWith('lookup-') ? targetId.slice('lookup-'.length) : targetId;
       const stripHdn = (q: ArchivedQuotation): ArchivedQuotation => {
-        if (q.id !== targetId && q.id !== cleanId) return q;
+        if (q.id !== targetId && q.id !== cleanId && q.id !== `lookup-${cleanId}`) return q;
         const {
           hasHdn: _h,
           hdnSerial: _s,
@@ -6694,8 +7028,17 @@ export default function App() {
     const remoteErrors: string[] = [];
     let hadRemoteSuccess = false;
 
-    if (target?.isStandalone || id.startsWith('hdn|')) {
-      const nextPrimary = archivedQuotesRef.current.filter((q) => q.id !== id);
+    const isTrulyStandalone = Boolean(target ? target.isStandalone : cleanTargetId.startsWith('hdn|'));
+    if (isTrulyStandalone) {
+      const isLookupStandalone =
+        (id.startsWith('lookup-') ||
+          historyLookupQuotesRef.current.some(
+            (q) => q.id === id || q.id === cleanTargetId || q.id === `lookup-${cleanTargetId}`
+          )) &&
+        !archivedQuotesRef.current.some((q) => q.id === cleanTargetId);
+      const nextPrimary = archivedQuotesRef.current.filter(
+        (q) => q.id !== id && q.id !== cleanTargetId
+      );
       archivedQuotesRef.current = nextPrimary;
       setArchivedQuotes(nextPrimary);
       saveArchivedQuotesToStorage(
@@ -6704,16 +7047,29 @@ export default function App() {
           ? MAX_CACHED_ARCHIVED_QUOTES_WITH_SHEET
           : MAX_LOCAL_ARCHIVED_QUOTES
       );
-      const sheetUrlToUse = target?.sourceSheetUrl || activeHdnSheetUrl;
+      const nextLookup = historyLookupQuotesRef.current.filter(
+        (q) => q.id !== id && q.id !== cleanTargetId && q.id !== `lookup-${cleanTargetId}`
+      );
+      if (nextLookup.length !== historyLookupQuotesRef.current.length) {
+        historyLookupQuotesRef.current = nextLookup;
+        setHistoryLookupQuotes(nextLookup);
+      }
+      const sheetUrlToUse =
+        target?.sourceSheetUrl ||
+        (isLookupStandalone ? historyLookupSheetUrl.trim() : '') ||
+        activeHdnSheetUrl;
+      const storeTabToUse = isLookupStandalone
+        ? historyLookupTab.trim() || historyStoreTab
+        : historyStoreTab;
       if (accessToken && sheetUrlToUse) {
         try {
-          await deleteStandaloneHdnFromQuoteStoreSheet(
+          const delRes = await deleteStandaloneHdnFromQuoteStoreSheet(
             sheetUrlToUse,
             accessToken,
-            id,
-            historyStoreTab
+            cleanTargetId,
+            storeTabToUse
           );
-          hadRemoteSuccess = true;
+          if (delRes.deleted) hadRemoteSuccess = true;
         } catch (err) {
           if (err instanceof SheetsAuthError) {
             clearCachedAccessToken();
@@ -6725,7 +7081,12 @@ export default function App() {
           );
         }
         try {
-          await deleteHdnFromStoreSheet(sheetUrlToUse, accessToken, id);
+          const legacyRes = await deleteHdnFromStoreSheet(
+            sheetUrlToUse,
+            accessToken,
+            cleanTargetId
+          );
+          if (legacyRes.deleted) hadRemoteSuccess = true;
         } catch (err) {
           if (err instanceof SheetsAuthError) {
             clearCachedAccessToken();
@@ -6742,10 +7103,23 @@ export default function App() {
       }
     } else if (target) {
       const links: Array<{ id: string; rowNumber?: number; sheetUrl?: string }> = [];
+      const addUniqueLink = (item: { id: string; rowNumber?: number; sheetUrl?: string }) => {
+        const cleanItemId = item.id.startsWith('lookup-')
+          ? item.id.slice('lookup-'.length)
+          : item.id;
+        if (
+          !links.some((l) => {
+            const lc = l.id.startsWith('lookup-') ? l.id.slice('lookup-'.length) : l.id;
+            return lc === cleanItemId;
+          })
+        ) {
+          links.push(item);
+        }
+      };
       if (target.sourceQuotes && target.sourceQuotes.length > 0) {
         for (const sq of target.sourceQuotes) {
           if (sq.sourceArchivedId) {
-            links.push({
+            addUniqueLink({
               id: sq.sourceArchivedId,
               ...(sq.sourceRowNumber !== undefined ? { rowNumber: sq.sourceRowNumber } : {}),
               ...(sq.sourceSheetUrl ? { sheetUrl: sq.sourceSheetUrl } : {}),
@@ -6753,33 +7127,60 @@ export default function App() {
           }
         }
       } else if (target.sourceArchivedId) {
-        links.push({
+        addUniqueLink({
           id: target.sourceArchivedId,
           ...(target.rowNumber !== undefined ? { rowNumber: target.rowNumber } : {}),
           ...(target.sourceSheetUrl ? { sheetUrl: target.sourceSheetUrl } : {}),
         });
       }
+      if (links.length === 0 && target.primaryRowId) {
+        addUniqueLink({
+          id: target.primaryRowId,
+          ...(target.rowNumber !== undefined ? { rowNumber: target.rowNumber } : {}),
+          ...(target.sourceSheetUrl ? { sheetUrl: target.sourceSheetUrl } : {}),
+        });
+      }
+      // Also clear any local quote rows whose hdnPrimaryRowId matches target.primaryRowId
+      if (target.primaryRowId) {
+        const cleanPrimary = target.primaryRowId.replace(/^lookup-/, '');
+        for (const q of [...archivedQuotesRef.current, ...historyLookupQuotesRef.current]) {
+          const qp = (q.hdnPrimaryRowId ?? '').replace(/^lookup-/, '');
+          if (qp && qp === cleanPrimary) {
+            addUniqueLink({
+              id: q.id,
+              ...(q.rowNumber !== undefined ? { rowNumber: q.rowNumber } : {}),
+              ...(q.sourceSheetUrl ? { sheetUrl: q.sourceSheetUrl } : {}),
+            });
+          }
+        }
+      }
       for (const link of links) {
         clearLocalQuoteHdn(link.id);
+        const cleanLinkId = link.id.startsWith('lookup-')
+          ? link.id.slice('lookup-'.length)
+          : link.id;
         const isLookupLink =
-          link.id.startsWith('lookup-') &&
-          !archivedQuotesRef.current.some((q) => q.id === link.id);
+          (link.id.startsWith('lookup-') ||
+            historyLookupQuotesRef.current.some(
+              (q) => q.id === link.id || q.id === cleanLinkId
+            )) &&
+          !archivedQuotesRef.current.some((q) => q.id === cleanLinkId);
         const url =
           link.sheetUrl ||
           (isLookupLink ? historyLookupSheetUrl.trim() : historyStoreSheetUrl.trim()) ||
           activeHdnSheetUrl;
         if (accessToken && url) {
           try {
-            await clearHdnFromQuoteStoreSheet({
+            const cRes = await clearHdnFromQuoteStoreSheet({
               spreadsheetUrlOrId: url,
               accessToken,
-              targetQuoteId: link.id,
+              targetQuoteId: cleanLinkId,
               ...(link.rowNumber !== undefined ? { targetRowNumber: link.rowNumber } : {}),
               storeSheetTitle: isLookupLink
                 ? historyLookupTab.trim() || historyStoreTab
                 : historyStoreTab,
             });
-            hadRemoteSuccess = true;
+            if (cRes.updated) hadRemoteSuccess = true;
           } catch (err) {
             if (err instanceof SheetsAuthError) {
               clearCachedAccessToken();
@@ -6922,6 +7323,9 @@ export default function App() {
     let initialSource: HdnSourceQuoteLink;
     let statusLabel: string;
 
+    const sourceBbgnBatchId = (record.batchId || loadedDraft.bbgnBatchId || '').trim();
+    const sourceBbgnNumber = (record.bbgnNumber || loadedDraft.bbgnNumber || '').trim();
+
     if (isLinkedToQuote) {
       const matchedQuote = findArchivedQuoteByLink(rawSrcQuoteNumber, rawSrcQuoteKey);
       const quoteArchivedId =
@@ -6948,6 +7352,8 @@ export default function App() {
         ...(quoteArchivedId ? { sourceArchivedId: quoteArchivedId } : {}),
         sourceQuoteKey: resolvedKey,
         sourceQuoteNumber: rawSrcQuoteNumber || record.bbgnNumber,
+        ...(sourceBbgnBatchId ? { sourceBbgnBatchId } : {}),
+        ...(sourceBbgnNumber ? { sourceBbgnNumber } : {}),
         quoteDate: matchedQuote?.archived.quoteDate || loadedDraft.bbgnDate || '',
         ...(quoteRowNumber !== undefined ? { sourceRowNumber: quoteRowNumber } : {}),
         ...(quoteSheetUrl ? { sourceSheetUrl: quoteSheetUrl } : {}),
@@ -6967,6 +7373,8 @@ export default function App() {
         sourceArchivedId: bbgnRowId,
         sourceQuoteKey: bbgnKey,
         sourceQuoteNumber: record.bbgnNumber || loadedDraft.bbgnNumber,
+        ...(sourceBbgnBatchId ? { sourceBbgnBatchId } : {}),
+        ...(sourceBbgnNumber ? { sourceBbgnNumber } : {}),
         quoteDate: record.bbgnDate || loadedDraft.bbgnDate || '',
         ...(bbgnRowNumber !== undefined ? { sourceRowNumber: bbgnRowNumber } : {}),
         ...(bbgnSheetUrl ? { sourceSheetUrl: bbgnSheetUrl } : {}),
@@ -6997,6 +7405,8 @@ export default function App() {
       minRows: hdnDefaults.minRows || 8,
       sourceQuoteKey: initialSource.sourceQuoteKey,
       sourceQuoteNumber: initialSource.sourceQuoteNumber,
+      ...(sourceBbgnBatchId ? { sourceBbgnBatchId } : {}),
+      ...(sourceBbgnNumber ? { sourceBbgnNumber } : {}),
       ...(initialSource.sourceArchivedId ? { sourceArchivedId: initialSource.sourceArchivedId } : {}),
       ...(initialSource.sourceRowNumber !== undefined
         ? { sourceRowNumber: initialSource.sourceRowNumber }
@@ -7699,6 +8109,8 @@ export default function App() {
     });
 
     const isDuplicate = mode === 'duplicate';
+    // Always clear previous edit context so duplicating/reopening from history never overwrites an unrelated row
+    activeQuoteEditContextRef.current = null;
     setQuoteDraft({
       documentTitle: isDuplicate ? quotationDefaults.documentTitle : 'BẢNG BÁO GIÁ',
       quoteNumber,
@@ -8042,6 +8454,10 @@ export default function App() {
     unchanged?: boolean;
     error?: string;
   }> {
+    if (missingLinksMessage) {
+      setQuotationHistoryStatus({ kind: 'error', text: missingLinksMessage });
+      return { modalShouldClose: false, saved: false, error: missingLinksMessage };
+    }
     const parts = targetDraft.quoteDate.split('-');
     const quoteDateVi =
       parts.length === 3 ? `${parts[2]}/${parts[1]}/${parts[0]}` : targetDraft.quoteDate;
@@ -8759,6 +9175,33 @@ export default function App() {
           isPreviewingHdn={isPreviewingHdn}
         />
 
+        {missingGoogleSheetLinks.length > 0 && (
+          <div
+            role="alert"
+            className="relative z-10 border-b border-[#E7A9A1] bg-[#FDF2F0] px-4 py-2.5 text-xs text-[#8E2216] shadow-sm sm:px-7"
+          >
+            <div className="mx-auto flex max-w-screen-2xl flex-wrap items-center justify-between gap-2">
+              <div className="flex items-start gap-2 font-medium">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#C93B2B]" aria-hidden="true" />
+                <span>
+                  Chưa liên kết đủ Google Sheet — đang thiếu:{' '}
+                  <strong>{missingGoogleSheetLinks.join(', ')}</strong>. Các thao tác lưu/xóa dữ
+                  liệu tạm thời bị khóa cho đến khi liên kết đủ.
+                </span>
+              </div>
+              {activeTab !== 'settings' && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('settings')}
+                  className="inline-flex h-7 shrink-0 items-center rounded-md border border-[#C93B2B]/40 bg-white px-2.5 text-[11px] font-bold text-[#A22B1E] transition-colors hover:bg-[#FCE8E6] whitespace-nowrap"
+                >
+                  Mở Cài đặt liên kết
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {activeLockConflicts.length > 0 && (
           <div
             role="alert"
@@ -9028,6 +9471,7 @@ export default function App() {
             onSaveCustomer={(payload, options) => handleSaveCustomer(payload, options)}
             catalogVersion={catalogVersion}
             onCatalogUpdated={handleCatalogUpdated}
+            missingLinksWarning={missingLinksMessage || null}
             bbgnDefaults={bbgnDefaults}
             onSaveBbgnDefaults={(nextDefaults, applyToCurrent) => {
               setBbgnDefaults(nextDefaults);
@@ -9289,6 +9733,7 @@ export default function App() {
             onGoogleLogin={() => handleGoogleLogin(googleUser?.email ?? undefined)}
             catalogVersion={catalogVersion}
             onCatalogUpdated={handleCatalogUpdated}
+            missingLinksWarning={missingLinksMessage || null}
             onSaveCustomer={(payload, options) => handleSaveCustomer(payload, options)}
             onUpdateSeller={handleUpdateSeller}
             quotationDefaults={quotationDefaults}
@@ -9709,6 +10154,17 @@ export default function App() {
       />
       <ExportedFilePreviewModal
         preview={exportedPreview}
+        savedFolderPath={lastExportSavedPath}
+        customerFolderName={lastExportCustomerFolder}
+        {...(activeExportDocRef.current
+          ? {
+              onChangeCustomerFolder: () => {
+                if (activeExportDocRef.current) {
+                  openChangeCustomerFolderPrompt(activeExportDocRef.current);
+                }
+              },
+            }
+          : {})}
         onClose={() => {
           setExportedPreview((prev) => {
             if (prev?.fileUrl.startsWith('blob:')) {
@@ -9726,6 +10182,34 @@ export default function App() {
         errorText={companyCodePrompt?.error ?? null}
         onConfirm={(code) => void handleConfirmCompanyCodePrompt(code)}
         onCancel={() => setCompanyCodePrompt(null)}
+      />
+      <CustomerFolderModal
+        open={Boolean(customerFolderPrompt)}
+        title={customerFolderPrompt?.title ?? 'Cấp Thư mục Khách hàng'}
+        description={customerFolderPrompt?.description ?? ''}
+        companyName={customerFolderPrompt?.companyName ?? ''}
+        taxCode={customerFolderPrompt?.taxCode ?? ''}
+        rootFolderName={exportRootHandle?.name ?? ''}
+        initialValue={customerFolderPrompt?.initialValue ?? ''}
+        busy={customerFolderPrompt?.busy ?? false}
+        errorText={customerFolderPrompt?.error ?? null}
+        confirmLabel={customerFolderPrompt?.confirmLabel ?? 'Lưu & Xuất file'}
+        {...(customerFolderPrompt?.secondaryActionLabel
+          ? { secondaryActionLabel: customerFolderPrompt.secondaryActionLabel }
+          : {})}
+        {...(customerFolderPrompt?.onSecondaryAction
+          ? { onSecondaryAction: customerFolderPrompt.onSecondaryAction }
+          : {})}
+        onConfirm={(folderName) => {
+          if (customerFolderPrompt) {
+            void customerFolderPrompt.onConfirm(folderName);
+          }
+        }}
+        onCancel={() => {
+          const cancelCb = customerFolderPrompt?.onCancel;
+          setCustomerFolderPrompt(null);
+          if (cancelCb) cancelCb();
+        }}
       />
       <ConfirmModal
         open={Boolean(closeConfirmState)}
@@ -9771,13 +10255,15 @@ export default function App() {
           setMissingFolderConfirm(null);
           if (!pending) return;
           void writeBlobToDirectory(pending.rootHandle, pending.fileName, pending.blob)
-            .then(() => {
-              lastExportSavedPathRef.current = pending.rootName;
+            .then((savedName) => {
+              lastExportActualFileNameRef.current = savedName;
+              setSavedExportPath(pending.rootName);
               pending.resolve(true);
             })
             .catch(() => {
               triggerBrowserDownload(pending.blob, pending.fileName);
-              lastExportSavedPathRef.current = 'Downloads (lỗi ghi thư mục)';
+              lastExportActualFileNameRef.current = pending.fileName;
+              setSavedExportPath('Downloads (lỗi ghi thư mục)');
               pending.resolve(true);
             });
         }}
@@ -9787,13 +10273,16 @@ export default function App() {
           if (!pending) return;
           void createCustomerSubfolder(pending.rootHandle, pending.folderName)
             .then((subDir) => writeBlobToDirectory(subDir, pending.fileName, pending.blob))
-            .then(() => {
-              lastExportSavedPathRef.current = `${pending.rootName}\\${pending.folderName}`;
+            .then((savedName) => {
+              lastExportActualFileNameRef.current = savedName;
+              setSavedExportPath(`${pending.rootName}\\${pending.folderName}`);
+              setLastExportCustomerFolder(pending.folderName);
               pending.resolve(true);
             })
             .catch(() => {
               triggerBrowserDownload(pending.blob, pending.fileName);
-              lastExportSavedPathRef.current = 'Downloads (không tạo được thư mục)';
+              lastExportActualFileNameRef.current = pending.fileName;
+              setSavedExportPath('Downloads (không tạo được thư mục)');
               pending.resolve(true);
             });
         }}

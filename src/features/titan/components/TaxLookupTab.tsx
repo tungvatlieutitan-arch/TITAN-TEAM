@@ -7,7 +7,6 @@ import {
   Link2,
   Loader2,
   Search,
-  UserPlus,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SheetMetadata } from '../services/googleSheets';
@@ -430,28 +429,6 @@ export function TaxLookupTab({
     setIsLookingUp(false);
   }
 
-  function handleManualEntry() {
-    const raw = taxInput.trim();
-    const isCode = /^[\d\s-]+$/.test(raw);
-    const normalized = isCode ? normalizeTaxCodeInput(raw) : '';
-    setDateAdded(formatTodayVi());
-    setExistingMatch(null);
-    setNameMatches([]);
-    setRecord({
-      taxCode: normalized,
-      companyName: isCode ? '' : raw,
-      address: '',
-      phone: '',
-      email: '',
-      status: 'NNT đang hoạt động',
-      source: 'Nhập tay',
-    });
-    setStatusBanner({
-      kind: 'info',
-      text: 'Đang ở chế độ nhập thủ công. Điền thông tin doanh nghiệp bên dưới rồi lưu vào danh sách.',
-    });
-  }
-
   function updateField<K extends keyof BusinessRecord>(field: K, value: BusinessRecord[K]) {
     setRecord((prev) => (prev ? { ...prev, [field]: value } : prev));
   }
@@ -719,14 +696,6 @@ export function TaxLookupTab({
               Nhập mã số thuế hoặc tên doanh nghiệp để tra cứu thông tin pháp nhân, bổ sung liên hệ nếu cần và lưu thẳng một dòng vào Google Sheet dùng chung.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={handleManualEntry}
-            className="inline-flex h-10 items-center gap-2 rounded-lg border border-[#DCE6EA] bg-white px-4 text-sm font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] whitespace-nowrap shrink-0"
-          >
-            <UserPlus className="h-4 w-4 text-[#0F8C7D]" aria-hidden="true" />
-            <span>Nhập thủ công</span>
-          </button>
         </div>
 
         <form

@@ -50,6 +50,7 @@ import {
   applyDimensionChangeWithPipeCalc,
   buildAutoProductName,
   buildAutoProductNameParts,
+  buildShapeDimDisplayKey,
   computePieceWeightKg,
   deleteMaterialGrade,
   deleteMaterialShape,
@@ -57,6 +58,7 @@ import {
   getDefaultDensityForGrade,
   getDefaultUnitForShape,
   getDimensionFieldsForShape,
+  loadEditableCustomShapes,
   loadMaterialGradesByRecent,
   loadMaterialShapesByRecent,
   loadMaterialUnitsByRecent,
@@ -66,6 +68,10 @@ import {
   recordRecentMaterialGrade,
   recordRecentMaterialShape,
   recordRecentMaterialUnit,
+  saveDimDisplayName,
+  updateCustomMaterialShape,
+  validateCustomShapeWeightFormula,
+  type CustomShapeEditorData,
 } from '../utils/materialCatalog';
 import { evaluatePriceFormula, hasFormulaSyntax } from '../utils/priceFormula';
 import { FormulaInput } from './FormulaInput';
@@ -114,6 +120,7 @@ interface BbgnTabProps {
   ) => Promise<SaveCustomerResult>;
   catalogVersion: number;
   onCatalogUpdated: () => void;
+  missingLinksWarning?: string | null;
   bbgnDefaults: BbgnDefaults;
   onSaveBbgnDefaults: (next: BbgnDefaults, applyToCurrent: boolean) => void;
   draft: BbgnDraft;
@@ -206,6 +213,7 @@ export function BbgnTab({
   onSaveCustomer,
   catalogVersion,
   onCatalogUpdated,
+  missingLinksWarning = null,
   bbgnDefaults,
   onSaveBbgnDefaults,
   draft,
@@ -999,25 +1007,52 @@ export function BbgnTab({
       return;
     }
     const seen = new Set<string>();
-    const cleanedFields: Array<{ key: string; label: string; title: string }> = [];
+    const cleanedFields: Array<{ key: string; label: string; title: string; displayName: string }> =
+      [];
     for (const f of customShapeModal.fields) {
       const label = f.label.trim();
       if (!label) continue;
       const lower = label.toLocaleLowerCase('vi');
       if (seen.has(lower)) continue;
       seen.add(lower);
-      cleanedFields.push({ key: label, label, title: f.title.trim() || label });
+      cleanedFields.push({
+        key: label,
+        label,
+        title: f.title.trim() || label,
+        displayName: f.displayName,
+      });
     }
     const normRaw = normalizeShapeKey(raw);
     const isBuiltIn = DEFAULT_MATERIAL_SHAPES.some((s) => normalizeShapeKey(s) === normRaw);
+    const trimmedFormula = customShapeModal.weightFormula.trim();
+    if (trimmedFormula) {
+      const formulaErr = validateCustomShapeWeightFormula(
+        trimmedFormula,
+        cleanedFields.map((f) => f.label)
+      );
+      if (formulaErr) {
+        setCustomShapeModal((prev) => (prev ? { ...prev, error: formulaErr } : prev));
+        return;
+      }
+    }
     const nextList = addCustomMaterialShape(
       raw,
-      isBuiltIn ? undefined : cleanedFields,
+      isBuiltIn
+        ? undefined
+        : cleanedFields.map(({ key, label, title }) => ({ key, label, title })),
       customShapeModal.displayName,
-      customShapeModal.defaultUnit
+      customShapeModal.defaultUnit,
+      trimmedFormula
     );
     const savedValue =
       nextList.find((s) => s.toLocaleLowerCase('vi') === raw.toLocaleLowerCase('vi')) ?? raw;
+    if (!isBuiltIn) {
+      for (const f of cleanedFields) {
+        if (f.displayName.length > 0) {
+          saveDimDisplayName(buildShapeDimDisplayKey(savedValue, f.label), f.displayName);
+        }
+      }
+    }
     recordRecentMaterialShape(savedValue);
     setMaterialShapes(loadMaterialShapesByRecent());
     onCatalogUpdated();
@@ -1040,6 +1075,53 @@ export function BbgnTab({
       }),
     }));
     setCustomShapeModal(null);
+  }
+
+  function handleSaveEditedShape(data: CustomShapeEditorData): string | null {
+    const cleanedFields: Array<{ key: string; label: string; title: string; displayName: string }> =
+      [];
+    if (!data.isBuiltIn) {
+      const hasMissingLabel = data.fields.some(
+        (f) => !f.label.trim() && (f.title.trim().length > 0 || f.displayName.trim().length > 0)
+      );
+      if (hasMissingLabel) {
+        return 'Vui lòng nhập ký hiệu cho ô kích thước hoặc xóa dòng trống.';
+      }
+      const seen = new Set<string>();
+      for (const f of data.fields) {
+        const label = f.label.trim();
+        if (!label) continue;
+        const lower = label.toLocaleLowerCase('vi');
+        if (seen.has(lower)) {
+          return `Ký hiệu "${label}" bị trùng. Vui lòng đặt tên ký hiệu khác nhau.`;
+        }
+        seen.add(lower);
+        cleanedFields.push({
+          key: label,
+          label,
+          title: f.title.trim() || label,
+          displayName: f.displayName,
+        });
+      }
+    }
+    const fieldNamesForValidation = data.isBuiltIn
+      ? data.fields.map((f) => f.label)
+      : cleanedFields.map((f) => f.label);
+    const trimmedFormula = data.weightFormula.trim();
+    if (trimmedFormula) {
+      const formulaErr = validateCustomShapeWeightFormula(trimmedFormula, fieldNamesForValidation);
+      if (formulaErr) return formulaErr;
+    }
+    updateCustomMaterialShape({
+      shape: data.name,
+      ...(data.isBuiltIn ? {} : { fields: cleanedFields }),
+      displayName: data.displayName,
+      defaultUnit: data.defaultUnit,
+      weightFormula: trimmedFormula,
+    });
+    setMaterialShapes(loadMaterialShapesByRecent());
+    onCatalogUpdated();
+    return null;
   }
 
   function handleSaveCustomUnitModal() {
@@ -1897,6 +1979,7 @@ export function BbgnTab({
                                     name: '',
                                     displayName: '',
                                     defaultUnit: '',
+                                    weightFormula: '',
                                     fields: [],
                                     error: '',
                                   });
@@ -2621,7 +2704,9 @@ export function BbgnTab({
         customUnitModal={customUnitModal}
         materialGrades={materialGrades}
         materialShapes={materialShapes}
+        editableCustomShapes={loadEditableCustomShapes()}
         materialUnits={materialUnits}
+        missingLinksWarning={missingLinksWarning}
         onChangeGradeModal={setCustomGradeModal}
         onSaveGradeModal={handleSaveCustomGradeModal}
         onDeleteGrade={handleDeleteMaterialGrade}
@@ -2631,11 +2716,16 @@ export function BbgnTab({
           const id = `dim-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
           setCustomShapeModal((prev) =>
             prev
-              ? { ...prev, error: '', fields: [...prev.fields, { id, label: '', title: '' }] }
+              ? {
+                  ...prev,
+                  error: '',
+                  fields: [...prev.fields, { id, label: '', title: '', displayName: '' }],
+                }
               : prev
           );
         }}
         onSaveShapeModal={handleSaveCustomShapeModal}
+        onSaveEditedShape={handleSaveEditedShape}
         onDeleteShape={handleDeleteMaterialShape}
         onCloseShapeModal={() => setCustomShapeModal(null)}
         onChangeUnitModal={setCustomUnitModal}

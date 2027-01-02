@@ -425,8 +425,36 @@ export function BbgnHistoryModal({
       : null;
     const quoteEntry = findQuoteEntryForBbgn(rec);
     const quoteHdn = quoteEntry ? getHdnStateForQuote(quoteEntry) : { linked: false, record: null };
-    const matched = directById ?? directByNum ?? quoteHdn.record;
-    return { linked: Boolean(matched || quoteHdn.linked), record: matched, quoteEntry };
+    const doesHdnMatchBbgn = (hdn: ArchivedHdn | null): boolean => {
+      if (!hdn) return true;
+      const targetBatchIds = new Set<string>();
+      const targetBbgnNums = new Set<string>();
+      const collect = (batchId?: string, bbgnNum?: string) => {
+        const b = (batchId ?? '').trim();
+        const n = (bbgnNum ?? '').trim().toLocaleUpperCase('vi');
+        if (b) targetBatchIds.add(b);
+        if (n) targetBbgnNums.add(n);
+      };
+      collect(hdn.sourceBbgnBatchId, hdn.sourceBbgnNumber);
+      collect(hdn.draft?.sourceBbgnBatchId, hdn.draft?.sourceBbgnNumber);
+      for (const sq of hdn.sourceQuotes ?? hdn.draft?.sourceQuotes ?? []) {
+        collect(sq.sourceBbgnBatchId, sq.sourceBbgnNumber);
+      }
+      if (targetBatchIds.size === 0 && targetBbgnNums.size === 0) return true;
+      const recBatchId = (rec.batchId ?? '').trim();
+      const recBbgnNum = (rec.bbgnNumber ?? '').trim().toLocaleUpperCase('vi');
+      return (
+        (Boolean(recBatchId) && targetBatchIds.has(recBatchId)) ||
+        (Boolean(recBbgnNum) && targetBbgnNums.has(recBbgnNum))
+      );
+    };
+    const quoteHdnMatchesThisBbgn = doesHdnMatchBbgn(quoteHdn.record);
+    const matched = directById ?? directByNum ?? (quoteHdnMatchesThisBbgn ? quoteHdn.record : null);
+    return {
+      linked: Boolean(matched || (quoteHdn.linked && quoteHdnMatchesThisBbgn)),
+      record: matched,
+      quoteEntry,
+    };
   }
 
   async function handlePreviewLinkedHdn(params: {

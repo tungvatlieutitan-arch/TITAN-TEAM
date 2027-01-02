@@ -1,5 +1,9 @@
-import { Plus, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Plus, Trash2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import {
+  loadCustomShapeEditorData,
+  type CustomShapeEditorData,
+} from '../../utils/materialCatalog';
 
 export interface CustomGradeModalState {
   itemId: string;
@@ -14,7 +18,8 @@ export interface CustomShapeModalState {
   name: string;
   displayName: string;
   defaultUnit: string;
-  fields: Array<{ id: string; label: string; title: string }>;
+  weightFormula: string;
+  fields: Array<{ id: string; label: string; title: string; displayName: string }>;
   error: string;
 }
 
@@ -30,7 +35,9 @@ interface CustomCatalogModalsProps {
   customUnitModal: CustomUnitModalState | null;
   materialGrades?: string[];
   materialShapes?: string[];
+  editableCustomShapes?: string[];
   materialUnits?: string[];
+  missingLinksWarning?: string | null;
   onChangeGradeModal: (
     updater: (prev: CustomGradeModalState | null) => CustomGradeModalState | null
   ) => void;
@@ -42,6 +49,7 @@ interface CustomCatalogModalsProps {
   ) => void;
   onAddShapeFieldRow: () => void;
   onSaveShapeModal: () => void;
+  onSaveEditedShape?: (data: CustomShapeEditorData) => string | null;
   onDeleteShape?: (shape: string) => void;
   onCloseShapeModal: () => void;
   onChangeUnitModal: (
@@ -57,7 +65,9 @@ export function CustomCatalogModals({
   customUnitModal,
   materialGrades = [],
   materialShapes = [],
+  editableCustomShapes = [],
   materialUnits = [],
+  missingLinksWarning = null,
   onChangeGradeModal,
   onSaveGradeModal,
   onDeleteGrade,
@@ -65,6 +75,7 @@ export function CustomCatalogModals({
   onChangeShapeModal,
   onAddShapeFieldRow,
   onSaveShapeModal,
+  onSaveEditedShape,
   onDeleteShape,
   onCloseShapeModal,
   onChangeUnitModal,
@@ -73,8 +84,12 @@ export function CustomCatalogModals({
 }: CustomCatalogModalsProps) {
   const [gradeMode, setGradeMode] = useState<'add' | 'delete'>('add');
   const [selectedGradeToDelete, setSelectedGradeToDelete] = useState('');
-  const [shapeMode, setShapeMode] = useState<'add' | 'delete'>('add');
+  const [shapeMode, setShapeMode] = useState<'add' | 'edit' | 'delete'>('add');
   const [selectedShapeToDelete, setSelectedShapeToDelete] = useState('');
+  const [selectedShapeToEdit, setSelectedShapeToEdit] = useState('');
+  const [editShapeData, setEditShapeData] = useState<CustomShapeEditorData | null>(null);
+  const [editShapeError, setEditShapeError] = useState('');
+  const isBlockedByMissingLinks = Boolean(missingLinksWarning);
 
   useEffect(() => {
     if (customGradeModal) {
@@ -87,8 +102,20 @@ export function CustomCatalogModals({
     if (customShapeModal) {
       setShapeMode('add');
       setSelectedShapeToDelete(materialShapes[0] ?? '');
+      const firstEditable = editableCustomShapes[0] ?? '';
+      setSelectedShapeToEdit(firstEditable);
+      setEditShapeData(firstEditable ? loadCustomShapeEditorData(firstEditable) : null);
+      setEditShapeError('');
     }
   }, [customShapeModal?.itemId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const renderMissingLinksBanner = () =>
+    missingLinksWarning ? (
+      <div className="mx-5 mt-3 flex items-start gap-2 rounded-lg border border-[#F3D1CD] bg-[#FDF2F0] px-3 py-2 text-xs font-medium text-[#A22B1E]">
+        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span>{missingLinksWarning}</span>
+      </div>
+    ) : null;
 
   return (
     <>
@@ -154,10 +181,13 @@ export function CustomCatalogModals({
               </div>
             )}
 
+            {renderMissingLinksBanner()}
+
             {gradeMode === 'add' ? (
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
+                  if (isBlockedByMissingLinks) return;
                   onSaveGradeModal();
                 }}
                 className="space-y-4 px-5 py-4"
@@ -239,7 +269,8 @@ export function CustomCatalogModals({
                   </button>
                   <button
                     type="submit"
-                    className="h-9 rounded-lg bg-[#0F8C7D] px-4 text-sm font-semibold text-white hover:bg-[#0C7568]"
+                    disabled={isBlockedByMissingLinks}
+                    className="h-9 rounded-lg bg-[#0F8C7D] px-4 text-sm font-semibold text-white hover:bg-[#0C7568] disabled:opacity-50"
                   >
                     Lưu Mác vật liệu
                   </button>
@@ -281,9 +312,9 @@ export function CustomCatalogModals({
                   </button>
                   <button
                     type="button"
-                    disabled={!selectedGradeToDelete}
+                    disabled={!selectedGradeToDelete || isBlockedByMissingLinks}
                     onClick={() => {
-                      if (!selectedGradeToDelete || !onDeleteGrade) return;
+                      if (!selectedGradeToDelete || !onDeleteGrade || isBlockedByMissingLinks) return;
                       onDeleteGrade(selectedGradeToDelete);
                       onCloseGradeModal();
                     }}
@@ -309,7 +340,7 @@ export function CustomCatalogModals({
           }}
           className="no-print fixed inset-0 z-50 flex items-center justify-center bg-[#16232E]/45 p-4 backdrop-blur-[1px]"
         >
-          <div className="flex max-h-[90vh] w-full max-w-lg flex-col rounded-xl border border-[#DCE6EA] bg-white shadow-xl">
+          <div className="flex max-h-[90vh] w-full max-w-2xl flex-col rounded-xl border border-[#DCE6EA] bg-white shadow-xl">
             <div className="flex items-center justify-between border-b border-[#DCE6EA] px-5 py-3.5">
               <h3
                 id="custom-shape-modal-title"
@@ -327,9 +358,9 @@ export function CustomCatalogModals({
               </button>
             </div>
 
-            {onDeleteShape && (
+            {(onDeleteShape || onSaveEditedShape) && (
               <div className="border-b border-[#EFF5F7] bg-[#F6FAFB] px-5 py-2">
-                <div className="inline-flex rounded-lg bg-[#EFF5F7] p-0.5">
+                <div className="inline-flex flex-wrap rounded-lg bg-[#EFF5F7] p-0.5">
                   <button
                     type="button"
                     onClick={() => setShapeMode('add')}
@@ -341,30 +372,57 @@ export function CustomCatalogModals({
                   >
                     Thêm mới
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShapeMode('delete');
-                      setSelectedShapeToDelete((prev) =>
-                        prev && materialShapes.includes(prev) ? prev : (materialShapes[0] ?? '')
-                      );
-                    }}
-                    className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
-                      shapeMode === 'delete'
-                        ? 'bg-white text-[#C93B2B] shadow-xs'
-                        : 'text-[#556877] hover:text-[#16232E]'
-                    }`}
-                  >
-                    Xóa mục đã có ({materialShapes.length})
-                  </button>
+                  {onSaveEditedShape && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShapeMode('edit');
+                        setEditShapeError('');
+                        const nextSel =
+                          selectedShapeToEdit && editableCustomShapes.includes(selectedShapeToEdit)
+                            ? selectedShapeToEdit
+                            : (editableCustomShapes[0] ?? '');
+                        setSelectedShapeToEdit(nextSel);
+                        setEditShapeData(nextSel ? loadCustomShapeEditorData(nextSel) : null);
+                      }}
+                      className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                        shapeMode === 'edit'
+                          ? 'bg-white text-[#0C7568] shadow-xs'
+                          : 'text-[#556877] hover:text-[#16232E]'
+                      }`}
+                    >
+                      Sửa dạng đã thêm ({editableCustomShapes.length})
+                    </button>
+                  )}
+                  {onDeleteShape && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShapeMode('delete');
+                        setSelectedShapeToDelete((prev) =>
+                          prev && materialShapes.includes(prev) ? prev : (materialShapes[0] ?? '')
+                        );
+                      }}
+                      className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                        shapeMode === 'delete'
+                          ? 'bg-white text-[#C93B2B] shadow-xs'
+                          : 'text-[#556877] hover:text-[#16232E]'
+                      }`}
+                    >
+                      Xóa mục đã có ({materialShapes.length})
+                    </button>
+                  )}
                 </div>
               </div>
             )}
+
+            {renderMissingLinksBanner()}
 
             {shapeMode === 'add' ? (
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
+                  if (isBlockedByMissingLinks) return;
                   onSaveShapeModal();
                 }}
                 className="flex flex-1 flex-col overflow-hidden"
@@ -463,19 +521,20 @@ export function CustomCatalogModals({
                       </p>
                     ) : (
                       <div className="mt-3 space-y-2">
-                        <div className="grid grid-cols-[minmax(96px,1fr)_minmax(120px,1.4fr)_32px] gap-2 px-0.5 text-[11px] font-medium text-[#556877]">
-                          <span>Tên cột / Ký hiệu *</span>
-                          <span>Mô tả (không bắt buộc)</span>
+                        <div className="grid grid-cols-[minmax(76px,0.9fr)_minmax(110px,1.25fr)_minmax(110px,1.15fr)_32px] gap-2 px-0.5 text-[11px] font-medium text-[#556877]">
+                          <span>Ký hiệu *</span>
+                          <span>Mô tả</span>
+                          <span>Tên Size theo dạng</span>
                           <span />
                         </div>
                         {customShapeModal.fields.map((field) => (
                           <div
                             key={field.id}
-                            className="grid grid-cols-[minmax(96px,1fr)_minmax(120px,1.4fr)_32px] items-center gap-2"
+                            className="grid grid-cols-[minmax(76px,0.9fr)_minmax(110px,1.25fr)_minmax(110px,1.15fr)_32px] items-center gap-2"
                           >
                             <input
                               type="text"
-                              placeholder="VD: OD, ID, T…"
+                              placeholder="VD: OD, A…"
                               value={field.label}
                               onChange={(e) => {
                                 const val = e.target.value;
@@ -512,6 +571,25 @@ export function CustomCatalogModals({
                               }}
                               className="h-9 w-full rounded border border-[#DCE6EA] bg-white px-2.5 text-sm text-[#16232E] focus:border-[#0F8C7D] focus:outline-none"
                             />
+                            <input
+                              type="text"
+                              placeholder="VD: Phi , x, OD…"
+                              value={field.displayName}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                onChangeShapeModal((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        fields: prev.fields.map((f) =>
+                                          f.id === field.id ? { ...f, displayName: val } : f
+                                        ),
+                                      }
+                                    : prev
+                                );
+                              }}
+                              className="h-9 w-full rounded border border-[#DCE6EA] bg-white px-2.5 text-sm text-[#16232E] focus:border-[#0F8C7D] focus:outline-none"
+                            />
                             <button
                               type="button"
                               title="Xóa ô kích thước"
@@ -533,11 +611,39 @@ export function CustomCatalogModals({
                           </div>
                         ))}
                         <p className="pt-1 text-[11px] text-[#556877]">
-                          Các ô kích thước này sẽ hiển thị khi chọn dạng này và tự động làm cột kích
+                          Các ô kích thước này sẽ hiển thị khi chọn dạng này, tự ghép vào Tên sản
+                          phẩm theo cột <strong>Tên Size theo dạng</strong> và tự động làm cột kích
                           thước khi lưu lên Google Sheet.
                         </p>
                       </div>
                     )}
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="custom-shape-formula-input"
+                      className="block text-xs font-medium text-[#556877]"
+                    >
+                      Công thức tính khối lượng (kg/PCS)
+                    </label>
+                    <input
+                      id="custom-shape-formula-input"
+                      type="text"
+                      placeholder="Không bắt buộc"
+                      value={customShapeModal.weightFormula}
+                      onChange={(e) =>
+                        onChangeShapeModal((prev) =>
+                          prev ? { ...prev, weightFormula: e.target.value, error: '' } : prev
+                        )
+                      }
+                      className="mt-1 h-10 w-full rounded-lg border border-[#DCE6EA] bg-[#F6FAFB] px-3 font-mono text-sm text-[#16232E] placeholder:font-sans placeholder:text-[#8496A4] focus:border-[#0F8C7D] focus:bg-white focus:outline-none"
+                    />
+                    <p className="mt-1.5 text-[11px] leading-relaxed text-[#556877]">
+                      Dùng đúng ký hiệu các ô kích thước đã đặt, <code className="font-semibold">KLR</code>,
+                      hàm <code className="font-semibold">PI()</code> (kiểu Excel) và các phép toán{' '}
+                      <code>+ - * / ^ ( )</code>. Hệ thống tính trực tiếp theo công thức bạn nhập. VD: Ống →{' '}
+                      <code className="text-[#0C7568]">PI() * (OD - T) * T * L * KLR / 1000000</code>
+                    </p>
                   </div>
 
                   {customShapeModal.error && (
@@ -557,9 +663,307 @@ export function CustomCatalogModals({
                   </button>
                   <button
                     type="submit"
-                    className="h-9 rounded-lg bg-[#0F8C7D] px-4 text-sm font-semibold text-white hover:bg-[#0C7568]"
+                    disabled={isBlockedByMissingLinks}
+                    className="h-9 rounded-lg bg-[#0F8C7D] px-4 text-sm font-semibold text-white hover:bg-[#0C7568] disabled:opacity-50"
                   >
                     Lưu Dạng vật liệu
+                  </button>
+                </div>
+              </form>
+            ) : shapeMode === 'edit' ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!editShapeData || !onSaveEditedShape || isBlockedByMissingLinks) return;
+                  const err = onSaveEditedShape(editShapeData);
+                  if (err) {
+                    setEditShapeError(err);
+                    return;
+                  }
+                  setEditShapeError('');
+                  onCloseShapeModal();
+                }}
+                className="flex flex-1 flex-col overflow-hidden"
+              >
+                <div className="space-y-4 overflow-y-auto px-5 py-4">
+                  {editableCustomShapes.length === 0 ? (
+                    <p className="rounded-lg border border-[#DCE6EA] bg-[#F6FAFB] px-4 py-6 text-center text-xs text-[#556877]">
+                      Chưa có dạng vật liệu tự thêm hoặc có công thức riêng nào để sửa. Hãy chuyển
+                      sang tab <strong>Thêm mới</strong> để tạo dạng mới.
+                    </p>
+                  ) : (
+                    <>
+                      <div>
+                        <label
+                          htmlFor="edit-shape-select"
+                          className="block text-xs font-medium text-[#556877]"
+                        >
+                          Chọn Dạng vật liệu cần sửa
+                        </label>
+                        <select
+                          id="edit-shape-select"
+                          value={selectedShapeToEdit}
+                          onChange={(e) => {
+                            const next = e.target.value;
+                            setSelectedShapeToEdit(next);
+                            setEditShapeData(next ? loadCustomShapeEditorData(next) : null);
+                            setEditShapeError('');
+                          }}
+                          className="mt-1 h-10 w-full rounded-lg border border-[#DCE6EA] bg-[#F6FAFB] px-3 text-sm text-[#16232E] focus:border-[#0F8C7D] focus:bg-white focus:outline-none"
+                        >
+                          {editableCustomShapes.map((s) => (
+                            <option key={s} value={s}>
+                              {s}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {editShapeData && (
+                        <>
+                          <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_150px]">
+                            <div>
+                              <label
+                                htmlFor="edit-shape-display-name"
+                                className="block text-xs font-medium text-[#556877]"
+                              >
+                                Tên đầy đủ (tự điền vào Tên SP)
+                              </label>
+                              <input
+                                id="edit-shape-display-name"
+                                type="text"
+                                value={editShapeData.displayName}
+                                onChange={(e) =>
+                                  setEditShapeData((prev) =>
+                                    prev ? { ...prev, displayName: e.target.value } : prev
+                                  )
+                                }
+                                className="mt-1 h-10 w-full rounded-lg border border-[#DCE6EA] bg-[#F6FAFB] px-3 text-sm text-[#16232E] focus:border-[#0F8C7D] focus:bg-white focus:outline-none"
+                              />
+                            </div>
+                            <div>
+                              <label
+                                htmlFor="edit-shape-default-unit"
+                                className="block text-xs font-medium text-[#556877]"
+                              >
+                                ĐVT tự động
+                              </label>
+                              <input
+                                id="edit-shape-default-unit"
+                                type="text"
+                                list="custom-shape-edit-units-list"
+                                value={editShapeData.defaultUnit}
+                                onChange={(e) =>
+                                  setEditShapeData((prev) =>
+                                    prev ? { ...prev, defaultUnit: e.target.value } : prev
+                                  )
+                                }
+                                className="mt-1 h-10 w-full rounded-lg border border-[#DCE6EA] bg-[#F6FAFB] px-3 text-sm text-[#16232E] focus:border-[#0F8C7D] focus:bg-white focus:outline-none"
+                              />
+                              <datalist id="custom-shape-edit-units-list">
+                                {materialUnits.map((u) => (
+                                  <option key={u} value={u} />
+                                ))}
+                              </datalist>
+                            </div>
+                          </div>
+
+                          <div className="rounded-lg border border-[#DCE6EA] bg-[#F6FAFB] p-3.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-[#16232E]">
+                                Ký hiệu &amp; ô kích thước
+                              </span>
+                              {!editShapeData.isBuiltIn && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setEditShapeData((prev) =>
+                                      prev
+                                        ? {
+                                            ...prev,
+                                            fields: [
+                                              ...prev.fields,
+                                              {
+                                                id: `edit-field-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                                                label: '',
+                                                title: '',
+                                                displayName: '',
+                                              },
+                                            ],
+                                          }
+                                        : prev
+                                    )
+                                  }
+                                  className="inline-flex h-8 items-center gap-1 rounded-md border border-[#0F8C7D] bg-white px-2.5 text-xs font-semibold text-[#0F8C7D] hover:bg-[#EBF6F4]"
+                                >
+                                  <Plus className="h-3.5 w-3.5" />
+                                  Thêm ô kích thước
+                                </button>
+                              )}
+                            </div>
+
+                            {editShapeData.fields.length === 0 ? (
+                              <p className="mt-2.5 text-xs text-[#556877]">
+                                Dạng vật liệu này chưa có ô kích thước nào.
+                              </p>
+                            ) : (
+                              <div className="mt-3 space-y-2">
+                                <div className="grid grid-cols-[minmax(76px,0.9fr)_minmax(110px,1.25fr)_minmax(110px,1.15fr)_32px] gap-2 px-0.5 text-[11px] font-medium text-[#556877]">
+                                  <span>Ký hiệu *</span>
+                                  <span>Mô tả</span>
+                                  <span>Tên Size theo dạng</span>
+                                  <span />
+                                </div>
+                                {editShapeData.fields.map((field) => (
+                                  <div
+                                    key={field.id}
+                                    className="grid grid-cols-[minmax(76px,0.9fr)_minmax(110px,1.25fr)_minmax(110px,1.15fr)_32px] items-center gap-2"
+                                  >
+                                    <input
+                                      type="text"
+                                      disabled={editShapeData.isBuiltIn}
+                                      placeholder="VD: OD, A…"
+                                      value={field.label}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        setEditShapeError('');
+                                        setEditShapeData((prev) =>
+                                          prev
+                                            ? {
+                                                ...prev,
+                                                fields: prev.fields.map((f) =>
+                                                  f.id === field.id ? { ...f, label: val } : f
+                                                ),
+                                              }
+                                            : prev
+                                        );
+                                      }}
+                                      className="h-9 w-full rounded border border-[#DCE6EA] bg-white px-2.5 font-mono text-sm text-[#16232E] focus:border-[#0F8C7D] focus:outline-none disabled:bg-[#EFF5F7] disabled:text-[#556877]"
+                                    />
+                                    <input
+                                      type="text"
+                                      disabled={editShapeData.isBuiltIn}
+                                      placeholder="VD: Đường kính ngoài"
+                                      value={field.title}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        setEditShapeData((prev) =>
+                                          prev
+                                            ? {
+                                                ...prev,
+                                                fields: prev.fields.map((f) =>
+                                                  f.id === field.id ? { ...f, title: val } : f
+                                                ),
+                                              }
+                                            : prev
+                                        );
+                                      }}
+                                      className="h-9 w-full rounded border border-[#DCE6EA] bg-white px-2.5 text-sm text-[#16232E] focus:border-[#0F8C7D] focus:outline-none disabled:bg-[#EFF5F7] disabled:text-[#556877]"
+                                    />
+                                    <input
+                                      type="text"
+                                      disabled={editShapeData.isBuiltIn}
+                                      placeholder="VD: Phi , x, OD…"
+                                      value={field.displayName}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        setEditShapeData((prev) =>
+                                          prev
+                                            ? {
+                                                ...prev,
+                                                fields: prev.fields.map((f) =>
+                                                  f.id === field.id ? { ...f, displayName: val } : f
+                                                ),
+                                              }
+                                            : prev
+                                        );
+                                      }}
+                                      className="h-9 w-full rounded border border-[#DCE6EA] bg-white px-2.5 text-sm text-[#16232E] focus:border-[#0F8C7D] focus:outline-none disabled:bg-[#EFF5F7] disabled:text-[#556877]"
+                                    />
+                                    {!editShapeData.isBuiltIn ? (
+                                      <button
+                                        type="button"
+                                        title="Xóa ô kích thước"
+                                        onClick={() => {
+                                          setEditShapeError('');
+                                          setEditShapeData((prev) =>
+                                            prev
+                                              ? {
+                                                  ...prev,
+                                                  fields: prev.fields.filter(
+                                                    (f) => f.id !== field.id
+                                                  ),
+                                                }
+                                              : prev
+                                          );
+                                        }}
+                                        className="inline-flex h-8 w-8 items-center justify-center rounded text-[#8496A4] hover:bg-[#FDECEC] hover:text-[#C93B2B]"
+                                      >
+                                        <Trash2 className="h-4 w-4" />
+                                      </button>
+                                    ) : (
+                                      <span />
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor="edit-shape-formula-input"
+                              className="block text-xs font-medium text-[#556877]"
+                            >
+                              Công thức tính khối lượng (kg/PCS)
+                            </label>
+                            <input
+                              id="edit-shape-formula-input"
+                              type="text"
+                              placeholder="Không bắt buộc"
+                              value={editShapeData.weightFormula}
+                              onChange={(e) => {
+                                setEditShapeError('');
+                                setEditShapeData((prev) =>
+                                  prev ? { ...prev, weightFormula: e.target.value } : prev
+                                );
+                              }}
+                              className="mt-1 h-10 w-full rounded-lg border border-[#DCE6EA] bg-[#F6FAFB] px-3 font-mono text-sm text-[#16232E] placeholder:font-sans placeholder:text-[#8496A4] focus:border-[#0F8C7D] focus:bg-white focus:outline-none"
+                            />
+                            <p className="mt-1.5 text-[11px] leading-relaxed text-[#556877]">
+                              Dùng đúng ký hiệu các ô kích thước đã đặt,{' '}
+                              <code className="font-semibold">KLR</code>, hàm{' '}
+                              <code className="font-semibold">PI()</code> (kiểu Excel) và các phép
+                              toán <code>+ - * / ^ ( )</code>. Hệ thống tính trực tiếp theo công
+                              thức bạn nhập.
+                            </p>
+                          </div>
+                        </>
+                      )}
+
+                      {editShapeError && (
+                        <p className="rounded-md bg-[#FDECEC] px-3 py-2 text-xs font-medium text-[#C93B2B]">
+                          {editShapeError}
+                        </p>
+                      )}
+                    </>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-end gap-2 border-t border-[#DCE6EA] bg-white px-5 py-3.5">
+                  <button
+                    type="button"
+                    onClick={onCloseShapeModal}
+                    className="h-9 rounded-lg border border-[#DCE6EA] bg-white px-4 text-sm font-medium text-[#556877] hover:bg-[#F6FAFB]"
+                  >
+                    Hủy
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={!editShapeData || editableCustomShapes.length === 0 || isBlockedByMissingLinks}
+                    className="h-9 rounded-lg bg-[#0F8C7D] px-4 text-sm font-semibold text-white hover:bg-[#0C7568] disabled:opacity-50"
+                  >
+                    Lưu thay đổi
                   </button>
                 </div>
               </form>
@@ -586,8 +990,8 @@ export function CustomCatalogModals({
                   </select>
                 </div>
                 <p className="rounded-md border border-[#F3D1CD] bg-[#FDF2F0] px-3 py-2 text-xs text-[#A22B1E]">
-                  Khi xóa Dạng vật liệu này, phần đặt tên đầy đủ, ĐVT tự động và toàn bộ cấu hình
-                  size đi kèm dạng này cũng sẽ tự động bị xóa.
+                  Khi xóa Dạng vật liệu này, phần đặt tên đầy đủ, ĐVT tự động, công thức tính khối
+                  lượng và toàn bộ cấu hình size đi kèm dạng này cũng sẽ tự động bị xóa.
                 </p>
                 <div className="flex items-center justify-end gap-2 border-t border-[#EFF5F7] pt-3">
                   <button
@@ -599,9 +1003,9 @@ export function CustomCatalogModals({
                   </button>
                   <button
                     type="button"
-                    disabled={!selectedShapeToDelete}
+                    disabled={!selectedShapeToDelete || isBlockedByMissingLinks}
                     onClick={() => {
-                      if (!selectedShapeToDelete || !onDeleteShape) return;
+                      if (!selectedShapeToDelete || !onDeleteShape || isBlockedByMissingLinks) return;
                       onDeleteShape(selectedShapeToDelete);
                       onCloseShapeModal();
                     }}
@@ -644,9 +1048,11 @@ export function CustomCatalogModals({
                 <X className="h-4 w-4" />
               </button>
             </div>
+            {renderMissingLinksBanner()}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
+                if (isBlockedByMissingLinks) return;
                 onSaveUnitModal();
               }}
               className="space-y-4 px-5 py-4"
@@ -687,7 +1093,8 @@ export function CustomCatalogModals({
                 </button>
                 <button
                   type="submit"
-                  className="h-9 rounded-lg bg-[#0F8C7D] px-4 text-sm font-semibold text-white hover:bg-[#0C7568]"
+                  disabled={isBlockedByMissingLinks}
+                  className="h-9 rounded-lg bg-[#0F8C7D] px-4 text-sm font-semibold text-white hover:bg-[#0C7568] disabled:opacity-50"
                 >
                   Lưu ĐVT
                 </button>

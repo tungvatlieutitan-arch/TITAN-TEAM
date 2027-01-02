@@ -1,4 +1,5 @@
 import {
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -38,6 +39,7 @@ import {
   computeSupplierAmounts,
   findMatchingHistory,
   formatAutoWeightInput,
+  parseVatLabel,
 } from './quotationHelpers';
 
 interface QuotationItemsSectionProps {
@@ -1284,6 +1286,73 @@ export function QuotationItemsSection({
                                   : '—'}
                               </span>
                             </div>
+                          </div>
+
+                          <div className="flex items-center justify-end border-t border-[#F0E8D2] pt-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (!modalItem) return;
+                                const { vatRate, vatIncluded } = parseVatLabel(
+                                  record.vatLabel ?? ''
+                                );
+                                const rawQty = String(record.quantity ?? '').trim();
+                                const parsedQty = rawQty ? parseDecimalInput(rawQty) : 0;
+                                const nextQty =
+                                  Number.isFinite(parsedQty) && parsedQty > 0
+                                    ? parsedQty
+                                    : modalItem.quantity;
+                                const nextPrice =
+                                  Number(record.unitPrice) > 0
+                                    ? Number(record.unitPrice)
+                                    : modalItem.unitPrice;
+                                const nextGrade =
+                                  (record.materialGrade ?? '').trim() || modalItem.materialGrade;
+                                const nextShape =
+                                  (record.materialShape ?? '').trim() || modalItem.materialShape;
+                                const nextDims =
+                                  record.dimsMap && Object.keys(record.dimsMap).length > 0
+                                    ? { ...record.dimsMap }
+                                    : modalItem.materialDims
+                                      ? { ...modalItem.materialDims }
+                                      : {};
+                                const defaultDensity = getDefaultDensityForGrade(nextGrade);
+                                const nextSupplierPrice =
+                                  record.supplierUnitPrice && record.supplierUnitPrice > 0
+                                    ? String(record.supplierUnitPrice).replace('.', ',')
+                                    : '';
+                                onUpdateItem(modalItem.id, {
+                                  ...(record.itemName ? { name: record.itemName, nameManual: true } : {}),
+                                  ...(record.unit ? { unit: record.unit } : {}),
+                                  quantity: nextQty,
+                                  quantityInput: '',
+                                  unitPrice: nextPrice,
+                                  unitPriceInput: '',
+                                  vatRate,
+                                  vatIncluded,
+                                  ...(nextGrade !== undefined ? { materialGrade: nextGrade } : {}),
+                                  ...(nextShape !== undefined ? { materialShape: nextShape } : {}),
+                                  materialDims: nextDims,
+                                  materialDensity:
+                                    defaultDensity !== null
+                                      ? String(defaultDensity)
+                                      : (modalItem.materialDensity ?? ''),
+                                  supplierName: record.supplierName ?? '',
+                                  supplierQty: record.supplierQty ?? '',
+                                  supplierWeight: record.supplierWeight ?? '',
+                                  supplierWeightManual: Boolean(record.supplierWeight),
+                                  supplierPriceMode: record.supplierPriceMode ?? 'kg',
+                                  supplierPriceInput: nextSupplierPrice,
+                                  supplierVatRate: vatRate,
+                                  supplierVatIncluded: false,
+                                });
+                                setDuplicateModal(null);
+                              }}
+                              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#0F8C7D] px-3 text-xs font-semibold text-white transition-colors hover:bg-[#0C7568] whitespace-nowrap"
+                            >
+                              <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Áp dụng đơn giá này</span>
+                            </button>
                           </div>
                         </div>
                       </div>
