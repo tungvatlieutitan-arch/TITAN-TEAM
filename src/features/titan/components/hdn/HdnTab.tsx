@@ -121,6 +121,10 @@ interface HdnTabProps {
   onSaveCurrentHdn: () => Promise<void> | void;
   onOpenSavedHdn: (record: ArchivedHdn, mode: 'reopen' | 'duplicate') => Promise<void> | void;
   onDeleteSavedHdn: (id: string) => Promise<void> | void;
+  onToggleQuoteHdnCompleted?: (
+    archived: ArchivedQuotation,
+    completed: boolean
+  ) => Promise<void> | void;
   onHydrateSavedHdn?: (record: ArchivedHdn) => Promise<HdnDraft | null>;
   isSavingHdn?: boolean;
   archivedQuotes: ArchivedQuotation[];
@@ -201,6 +205,7 @@ export function HdnTab({
   onSaveCurrentHdn,
   onOpenSavedHdn,
   onDeleteSavedHdn,
+  onToggleQuoteHdnCompleted,
   onHydrateSavedHdn,
   isSavingHdn = false,
   archivedQuotes,
@@ -1938,6 +1943,7 @@ export function HdnTab({
         isSavingHdn={isSavingHdn}
         onOpenSavedHdn={onOpenSavedHdn}
         onDeleteSavedHdn={onDeleteSavedHdn}
+        {...(onToggleQuoteHdnCompleted ? { onToggleQuoteHdnCompleted } : {})}
         {...(onHydrateSavedHdn ? { onHydrateSavedHdn } : {})}
         onCreateFromArchivedQuote={onCreateFromArchivedQuote}
         onCreateFromHistoryGroup={onCreateFromHistoryGroup}

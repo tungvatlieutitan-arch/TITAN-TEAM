@@ -187,6 +187,10 @@ interface BbgnTabProps {
   onCreateHdnFromHistoryGroup?: (group: GroupedQuotationHistory, sourceQuoteKey: string) => void;
   onCreateHdnFromBbgn?: (record: ArchivedBbgn) => Promise<void> | void;
   onDeleteSavedHdn?: (id: string) => Promise<void> | void;
+  onToggleQuoteHdnCompleted?: (
+    archived: ArchivedQuotation,
+    completed: boolean
+  ) => Promise<void> | void;
 }
 
 const A4_PREVIEW_WIDTH_PX = 794;
@@ -260,6 +264,7 @@ export function BbgnTab({
   onCreateHdnFromHistoryGroup,
   onCreateHdnFromBbgn,
   onDeleteSavedHdn,
+  onToggleQuoteHdnCompleted,
 }: BbgnTabProps) {
   const previewViewportRef = useRef<HTMLDivElement>(null);
   const [sheetMetrics, setSheetMetrics] = useState<{ width: number; height: number }>({
@@ -2641,6 +2646,7 @@ export function BbgnTab({
         {...(onCreateHdnFromHistoryGroup ? { onCreateHdnFromHistoryGroup } : {})}
         {...(onCreateHdnFromBbgn ? { onCreateHdnFromBbgn } : {})}
         {...(onDeleteSavedHdn ? { onDeleteSavedHdn } : {})}
+        {...(onToggleQuoteHdnCompleted ? { onToggleQuoteHdnCompleted } : {})}
         onClose={() => setIsHistoryModalOpen(false)}
       />
 

@@ -32,8 +32,10 @@ import type {
 } from '../../types/business';
 import { getDefaultDensityForGrade, parseDecimalInput } from '../../utils/materialCatalog';
 import { formatIsoToday, formatVnd, isSameTaxCode } from '../../utils/vietnameseMoney';
+import { computeQuoteHdnSummaryState, type QuoteHdnSummaryState } from '../../utils/hdnStatus';
 import { ConfirmModal } from '../ConfirmModal';
 import { HistoryHdnPreviewModal } from '../hdn/HistoryHdnPreviewModal';
+import { QuoteHdnsModal } from '../hdn/QuoteHdnsModal';
 import { HistoryQuotePreviewModal } from '../quotation/HistoryQuotePreviewModal';
 import { BbgnQuoteBatchesModal } from './BbgnQuoteBatchesModal';
 import { BbgnSaveConfirmModal } from './BbgnSaveConfirmModal';
@@ -93,6 +95,10 @@ interface BbgnHistoryModalProps {
   onCreateHdnFromHistoryGroup?: (group: GroupedQuotationHistory, sourceQuoteKey: string) => void;
   onCreateHdnFromBbgn?: (record: ArchivedBbgn) => Promise<void> | void;
   onDeleteSavedHdn?: (id: string) => Promise<void> | void;
+  onToggleQuoteHdnCompleted?: (
+    archived: ArchivedQuotation,
+    completed: boolean
+  ) => Promise<void> | void;
   isSavingBbgn?: boolean;
   storeSummaryText?: string;
   onClose: () => void;
@@ -169,6 +175,7 @@ export function BbgnHistoryModal({
   onCreateHdnFromHistoryGroup,
   onCreateHdnFromBbgn,
   onDeleteSavedHdn,
+  onToggleQuoteHdnCompleted,
   isSavingBbgn = false,
   storeSummaryText,
   onClose,
@@ -193,6 +200,7 @@ export function BbgnHistoryModal({
   const [previewingBbgnId, setPreviewingBbgnId] = useState<string | null>(null);
   const [creatingQuoteFromBbgnId, setCreatingQuoteFromBbgnId] = useState<string | null>(null);
   const [batchesEntry, setBatchesEntry] = useState<MergedQuoteEntry | null>(null);
+  const [hdnsEntry, setHdnsEntry] = useState<MergedQuoteEntry | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ArchivedBbgn | null>(null);
   const [isSaveConfirmOpen, setIsSaveConfirmOpen] = useState(false);
   const [isLoadingSaveSource, setIsLoadingSaveSource] = useState(false);
@@ -324,26 +332,31 @@ export function BbgnHistoryModal({
   }
 
   const savedHdnLookup = useMemo(() => {
-    const byArchivedId = new Map<string, ArchivedHdn>();
-    const byKey = new Map<string, ArchivedHdn>();
-    const byNumber = new Map<string, ArchivedHdn>();
+    const byArchivedId = new Map<string, ArchivedHdn[]>();
+    const byKey = new Map<string, ArchivedHdn[]>();
+    const byNumber = new Map<string, ArchivedHdn[]>();
+    const pushUnique = (map: Map<string, ArchivedHdn[]>, key: string, rec: ArchivedHdn) => {
+      if (!key) return;
+      const list = map.get(key) ?? [];
+      if (!list.some((x) => x.id === rec.id)) list.push(rec);
+      map.set(key, list);
+    };
     const sorted = [...savedHdns].sort((a, b) =>
       (b.updatedAt || '').localeCompare(a.updatedAt || '')
     );
     for (const rec of sorted) {
       const register = (archIdRaw?: string, keyRaw?: string, numRaw?: string) => {
         const archId = (archIdRaw ?? '').trim();
-        if (archId && !byArchivedId.has(archId)) {
-          byArchivedId.set(archId, rec);
+        if (archId) {
+          pushUnique(byArchivedId, archId, rec);
           if (archId.startsWith('lookup-')) {
-            const raw = archId.slice('lookup-'.length);
-            if (!byArchivedId.has(raw)) byArchivedId.set(raw, rec);
+            pushUnique(byArchivedId, archId.slice('lookup-'.length), rec);
           }
         }
         const key = (keyRaw ?? '').trim();
-        if (key && !byKey.has(key)) byKey.set(key, rec);
+        if (key) pushUnique(byKey, key, rec);
         const num = (numRaw ?? '').trim().toLocaleUpperCase('vi');
-        if (num && !byNumber.has(num)) byNumber.set(num, rec);
+        if (num) pushUnique(byNumber, num, rec);
       };
       register(
         rec.sourceArchivedId ?? rec.draft?.sourceArchivedId,
@@ -357,29 +370,33 @@ export function BbgnHistoryModal({
     return { byArchivedId, byKey, byNumber };
   }, [savedHdns]);
 
-  function getHdnStateForQuote(entry: MergedQuoteEntry): {
-    linked: boolean;
-    record: ArchivedHdn | null;
-  } {
-    let matched: ArchivedHdn | null = null;
+  function getHdnStateForQuote(entry: MergedQuoteEntry): QuoteHdnSummaryState {
+    const collected: ArchivedHdn[] = [];
+    const seen = new Set<string>();
+    const addAll = (list?: ArchivedHdn[]) => {
+      if (!list) return;
+      for (const r of list) {
+        if (seen.has(r.id)) continue;
+        seen.add(r.id);
+        collected.push(r);
+      }
+    };
     if (entry.kind === 'archived') {
       const rawId = entry.archived.id.startsWith('lookup-')
         ? entry.archived.id.slice('lookup-'.length)
         : entry.archived.id;
-      matched =
-        savedHdnLookup.byArchivedId.get(entry.archived.id) ??
-        savedHdnLookup.byArchivedId.get(rawId) ??
-        null;
+      addAll(savedHdnLookup.byArchivedId.get(entry.archived.id));
+      addAll(savedHdnLookup.byArchivedId.get(rawId));
     }
-    if (!matched && entry.sourceQuoteKey) {
-      matched = savedHdnLookup.byKey.get(entry.sourceQuoteKey) ?? null;
+    if (entry.sourceQuoteKey) addAll(savedHdnLookup.byKey.get(entry.sourceQuoteKey));
+    if (entry.quoteNumber.trim()) {
+      addAll(savedHdnLookup.byNumber.get(entry.quoteNumber.trim().toLocaleUpperCase('vi')));
     }
-    if (!matched && entry.quoteNumber.trim()) {
-      matched =
-        savedHdnLookup.byNumber.get(entry.quoteNumber.trim().toLocaleUpperCase('vi')) ?? null;
-    }
-    const hasMeta = entry.kind === 'archived' && Boolean(entry.archived.hasHdn);
-    return { linked: Boolean(matched || hasMeta), record: matched };
+    return computeQuoteHdnSummaryState({
+      archived: entry.kind === 'archived' ? entry.archived : null,
+      linkedRecords: collected,
+      quoteTotalAmount: entry.totalAmount,
+    });
   }
 
   function findQuoteEntryForBbgn(rec: ArchivedBbgn): MergedQuoteEntry | null {
@@ -419,12 +436,12 @@ export function BbgnHistoryModal({
     record: ArchivedHdn | null;
     quoteEntry: MergedQuoteEntry | null;
   } {
-    const directById = savedHdnLookup.byArchivedId.get(rec.id) ?? null;
+    const directById = savedHdnLookup.byArchivedId.get(rec.id)?.[0] ?? null;
     const directByNum = rec.bbgnNumber.trim()
-      ? savedHdnLookup.byNumber.get(rec.bbgnNumber.trim().toLocaleUpperCase('vi')) ?? null
+      ? savedHdnLookup.byNumber.get(rec.bbgnNumber.trim().toLocaleUpperCase('vi'))?.[0] ?? null
       : null;
     const quoteEntry = findQuoteEntryForBbgn(rec);
-    const quoteHdn = quoteEntry ? getHdnStateForQuote(quoteEntry) : { linked: false, record: null };
+    const quoteHdn = quoteEntry ? getHdnStateForQuote(quoteEntry) : null;
     const doesHdnMatchBbgn = (hdn: ArchivedHdn | null): boolean => {
       if (!hdn) return true;
       const targetBatchIds = new Set<string>();
@@ -448,10 +465,12 @@ export function BbgnHistoryModal({
         (Boolean(recBbgnNum) && targetBbgnNums.has(recBbgnNum))
       );
     };
-    const quoteHdnMatchesThisBbgn = doesHdnMatchBbgn(quoteHdn.record);
-    const matched = directById ?? directByNum ?? (quoteHdnMatchesThisBbgn ? quoteHdn.record : null);
+    const quoteHdnRecordMatch = quoteHdn
+      ? quoteHdn.records.find((h) => doesHdnMatchBbgn(h)) ?? null
+      : null;
+    const matched = directById ?? directByNum ?? quoteHdnRecordMatch;
     return {
-      linked: Boolean(matched || (quoteHdn.linked && quoteHdnMatchesThisBbgn)),
+      linked: Boolean(matched || (quoteHdn && quoteHdn.count > 0 && quoteHdn.records.length === 0)),
       record: matched,
       quoteEntry,
     };
@@ -924,7 +943,10 @@ export function BbgnHistoryModal({
                         </button>
                         {(() => {
                           const hdnState = getHdnStateForQuote(entry);
-                          if (!hdnState.linked && (!onCreateHdnFromArchived || !onCreateHdnFromHistoryGroup)) {
+                          if (
+                            hdnState.status === 'none' &&
+                            (!onCreateHdnFromArchived || !onCreateHdnFromHistoryGroup)
+                          ) {
                             return null;
                           }
                           return (
@@ -933,14 +955,8 @@ export function BbgnHistoryModal({
                               disabled={loadingId !== null || previewLoadingKey !== null}
                               onClick={async (e) => {
                                 e.stopPropagation();
-                                if (hdnState.linked) {
-                                  await handlePreviewLinkedHdn({
-                                    linkedHdn: hdnState.record,
-                                    linkedArchived: entry.kind === 'archived' ? entry.archived : null,
-                                    sourceQuoteKey: entry.sourceQuoteKey,
-                                    sourceQuoteNumber: entry.quoteNumber,
-                                    loadingKey: `hdn:${entry.key}`,
-                                  });
+                                if (hdnState.count >= 1) {
+                                  setHdnsEntry(entry);
                                   return;
                                 }
                                 if (entry.kind === 'archived') {
@@ -957,19 +973,21 @@ export function BbgnHistoryModal({
                                 }
                               }}
                               className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2.5 text-xs font-semibold transition-colors disabled:opacity-60 whitespace-nowrap ${
-                                hdnState.linked
-                                  ? 'border-[#E6A29B] bg-[#FDF2F0] text-[#CC0000] hover:bg-[#FBE4E0]'
-                                  : 'border-[#F2C7C1] bg-white text-[#CC0000] hover:bg-[#FDF2F0]'
+                                hdnState.status === 'completed'
+                                  ? 'border-[#0C7568] bg-[#0C7568] text-white hover:bg-[#095E53]'
+                                  : hdnState.status === 'partial'
+                                    ? 'border-[#E5C97B] bg-[#FFF8DC] text-[#7A5400] hover:bg-[#FEF0B8]'
+                                    : 'border-[#F2C7C1] bg-white text-[#CC0000] hover:bg-[#FDF2F0]'
                               }`}
                             >
-                              {previewLoadingKey === `hdn:${entry.key}` ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                              ) : hdnState.linked ? (
+                              {hdnState.status === 'completed' ? (
                                 <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              ) : hdnState.status === 'partial' ? (
+                                <Clock className="h-3.5 w-3.5" aria-hidden="true" />
                               ) : (
                                 <ReceiptText className="h-3.5 w-3.5" aria-hidden="true" />
                               )}
-                              <span>{hdnState.linked ? 'Đã xuất HĐ' : 'Lập HĐN từ BG này'}</span>
+                              <span>{hdnState.label}</span>
                             </button>
                           );
                         })()}
@@ -1525,6 +1543,63 @@ export function BbgnHistoryModal({
             : {})}
         />
       )}
+
+      {hdnsEntry &&
+        (() => {
+          const liveArch =
+            hdnsEntry.kind === 'archived'
+              ? archivedQuotes.find((q) => q.id === hdnsEntry.archived.id) ?? hdnsEntry.archived
+              : null;
+          const hdnSummary = getHdnStateForQuote(
+            liveArch && hdnsEntry.kind === 'archived' ? { ...hdnsEntry, archived: liveArch } : hdnsEntry
+          );
+          return (
+            <QuoteHdnsModal
+              open
+              quoteNumber={hdnsEntry.quoteNumber}
+              quoteDateLabel={hdnsEntry.dateLabel}
+              customerName={hdnsEntry.customerName}
+              customerTaxCode={hdnsEntry.customerTaxCode}
+              sourceQuoteKey={hdnsEntry.sourceQuoteKey}
+              archived={liveArch}
+              hdnRecords={hdnSummary.records}
+              quoteTotal={hdnsEntry.totalAmount}
+              isCompleted={hdnSummary.completed}
+              onEnsureArchivedLoaded={onEnsureArchivedLoaded}
+              onOpenHdn={async (arch, rec, key) => {
+                if (onOpenLinkedHdn) {
+                  await onOpenLinkedHdn(arch, rec, key ?? hdnsEntry.sourceQuoteKey);
+                }
+                onClose();
+              }}
+              onCreateAnotherHdn={async () => {
+                if (hdnsEntry.kind === 'archived') {
+                  const targetArch = liveArch ?? hdnsEntry.archived;
+                  const loaded = targetArch.draft
+                    ? targetArch
+                    : await onEnsureArchivedLoaded(targetArch);
+                  if (loaded?.draft) {
+                    onCreateHdnFromArchived?.(loaded, hdnsEntry.sourceQuoteKey);
+                    onClose();
+                  }
+                } else {
+                  onCreateHdnFromHistoryGroup?.(hdnsEntry.group, hdnsEntry.sourceQuoteKey);
+                  onClose();
+                }
+              }}
+              {...(onDeleteSavedHdn ? { onDeleteHdn: onDeleteSavedHdn } : {})}
+              {...(onToggleQuoteHdnCompleted && liveArch
+                ? {
+                    onToggleCompleted: async (completed) => {
+                      await onToggleQuoteHdnCompleted(liveArch, completed);
+                    },
+                  }
+                : {})}
+              seller={seller}
+              onClose={() => setHdnsEntry(null)}
+            />
+          );
+        })()}
     </div>
   );
 }

@@ -177,6 +177,10 @@ interface QuotationTabProps {
     sourceQuoteKey: string
   ) => Promise<void> | void;
   onDeleteSavedHdn?: (id: string) => Promise<void> | void;
+  onToggleQuoteHdnCompleted?: (
+    archived: ArchivedQuotation,
+    completed: boolean
+  ) => Promise<void> | void;
   onDeleteArchivedQuote?: (archived: ArchivedQuotation) => Promise<void> | void;
 }
 
@@ -259,6 +263,7 @@ export function QuotationTab({
   savedHdns,
   onOpenLinkedHdn,
   onDeleteSavedHdn,
+  onToggleQuoteHdnCompleted,
   onDeleteArchivedQuote,
 }: QuotationTabProps) {
   const previewViewportRef = useRef<HTMLDivElement>(null);
@@ -1303,6 +1308,7 @@ export function QuotationTab({
         {...(savedHdns ? { savedHdns } : {})}
         {...(onOpenLinkedHdn ? { onOpenLinkedHdn } : {})}
         {...(onDeleteSavedHdn ? { onDeleteSavedHdn } : {})}
+        {...(onToggleQuoteHdnCompleted ? { onToggleQuoteHdnCompleted } : {})}
         {...(onDeleteArchivedQuote ? { onDeleteArchivedQuote } : {})}
       />
 

@@ -122,22 +122,6 @@ export function ExportedFilePreviewModal({
     }
   }, [preview]);
 
-  const handleOpenPdfFolder = useCallback(() => {
-    if (!preview || preview.kind !== 'pdf') return;
-    if (resetTimerRef.current !== null) {
-      window.clearTimeout(resetTimerRef.current);
-      resetTimerRef.current = null;
-    }
-    const locationText = savedFolderPath
-      ? `Thư mục đã lưu: "${savedFolderPath}".`
-      : 'File PDF đã tải vào thư mục Downloads của trình duyệt.';
-    setCopyState('copied');
-    setCopyTarget('pdf');
-    setCopyMessage(
-      `${locationText} Trình duyệt web không được phép tự mở cửa sổ File Explorer/Finder — hãy mở thư mục này hoặc bấm "Tải lại" để lấy file PDF.`
-    );
-  }, [preview, savedFolderPath]);
-
   useEffect(() => {
     if (!preview) return;
     const activePreview = preview;
@@ -148,19 +132,15 @@ export function ExportedFilePreviewModal({
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
         const selectedText = window.getSelection()?.toString() ?? '';
-        if (!selectedText) {
+        if (!selectedText && (activePreview.previewImageUrl || activePreview.kind !== 'pdf')) {
           e.preventDefault();
-          if (activePreview.previewImageUrl || activePreview.kind !== 'pdf') {
-            void handleCopyImage();
-          } else {
-            handleOpenPdfFolder();
-          }
+          void handleCopyImage();
         }
       }
     }
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [preview, onClose, handleCopyImage, handleOpenPdfFolder]);
+  }, [preview, onClose, handleCopyImage]);
 
   if (!preview) return null;
 
@@ -224,17 +204,6 @@ export function ExportedFilePreviewModal({
                     <span>COPY ảnh</span>
                   </>
                 )}
-              </button>
-            )}
-            {isPdf && (
-              <button
-                type="button"
-                onClick={handleOpenPdfFolder}
-                title="Xem đường dẫn thư mục chứa file PDF"
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#CC0000]/40 bg-white px-3 text-xs font-bold text-[#CC0000] transition-colors hover:bg-[#FDF2F0] whitespace-nowrap"
-              >
-                <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Mở thư mục chứa PDF</span>
               </button>
             )}
 

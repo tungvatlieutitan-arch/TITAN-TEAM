@@ -25,6 +25,11 @@ import {
   type CustomCatalogSnapshot,
 } from '../utils/materialCatalog';
 import { dedupeHdnDraftForStorage, hydrateHdnDraftFromStorage } from '../utils/hdnGrouping';
+import {
+  computeHdnDraftGrandTotal,
+  getHdnIdentityKey,
+  isHdnAmountFullyMatched,
+} from '../utils/hdnStatus';
 
 export const APP_CONFIG_SHEET_TITLE = '_CauHinhTitan';
 
@@ -2881,6 +2886,8 @@ interface DecodedStorePayload {
   isStandaloneBbgn: boolean;
   isStandaloneHdn: boolean;
   hdnDraft: HdnDraft | null;
+  hdnDrafts: HdnDraft[];
+  hdnCompleted: boolean | null;
   hdnPointer: HdnPointerMeta | null;
   corrupted?: boolean;
 }
@@ -2920,6 +2927,8 @@ function decodeStoreRowChunks(cells: string[]): DecodedStorePayload {
       isStandaloneBbgn: false,
       isStandaloneHdn: false,
       hdnDraft: null,
+      hdnDrafts: [],
+      hdnCompleted: null,
       hdnPointer: null,
     };
   }
@@ -2934,6 +2943,8 @@ function decodeStoreRowChunks(cells: string[]): DecodedStorePayload {
         isStandaloneBbgn: false,
         isStandaloneHdn: false,
         hdnDraft: null,
+        hdnDrafts: [],
+        hdnCompleted: null,
         hdnPointer: null,
         corrupted: true,
       };
@@ -2952,9 +2963,20 @@ function decodeStoreRowChunks(cells: string[]): DecodedStorePayload {
       typeof obj['__bbgnCompleted'] === 'boolean' ? obj['__bbgnCompleted'] : null;
     const isStandaloneBbgn = Boolean(obj['__standaloneBbgn']);
     const isStandaloneHdn = Boolean(obj['__standaloneHdn']);
-    const hdnDraft = isValidHdnDraft(obj['__hdn'])
+    const singleHdn = isValidHdnDraft(obj['__hdn'])
       ? hydrateHdnDraftFromStorage(obj['__hdn'])
       : null;
+    const rawHdnList = obj['__hdns'];
+    const hdnDrafts: HdnDraft[] = Array.isArray(rawHdnList)
+      ? rawHdnList
+          .filter((item): item is HdnDraft => isValidHdnDraft(item))
+          .map((item) => hydrateHdnDraftFromStorage(item))
+      : singleHdn
+        ? [singleHdn]
+        : [];
+    const hdnDraft = hdnDrafts[hdnDrafts.length - 1] ?? singleHdn;
+    const hdnCompleted =
+      typeof obj['__hdnCompleted'] === 'boolean' ? obj['__hdnCompleted'] : null;
     const hdnPointer = isValidHdnPointer(obj['__hdnPointer']) ? obj['__hdnPointer'] : null;
     if (isStandaloneBbgn) {
       return {
@@ -2965,6 +2987,8 @@ function decodeStoreRowChunks(cells: string[]): DecodedStorePayload {
         isStandaloneBbgn: true,
         isStandaloneHdn: false,
         hdnDraft,
+        hdnDrafts,
+        hdnCompleted,
         hdnPointer,
         ...(!bbgnDraft ? { corrupted: true } : {}),
       };
@@ -2978,6 +3002,8 @@ function decodeStoreRowChunks(cells: string[]): DecodedStorePayload {
         isStandaloneBbgn: false,
         isStandaloneHdn: true,
         hdnDraft,
+        hdnDrafts: hdnDraft ? [hdnDraft] : [],
+        hdnCompleted: true,
         hdnPointer: null,
         ...(!hdnDraft ? { corrupted: true } : {}),
       };
@@ -2991,6 +3017,8 @@ function decodeStoreRowChunks(cells: string[]): DecodedStorePayload {
         isStandaloneBbgn: false,
         isStandaloneHdn: false,
         hdnDraft,
+        hdnDrafts,
+        hdnCompleted,
         hdnPointer,
         corrupted: true,
       };
@@ -3002,6 +3030,8 @@ function decodeStoreRowChunks(cells: string[]): DecodedStorePayload {
       __standaloneBbgn: _ignoreFlag,
       __standaloneHdn: _ignoreHdnFlag,
       __hdn: _ignoreHdn,
+      __hdns: _ignoreHdns,
+      __hdnCompleted: _ignoreHdnCompleted,
       __hdnPointer: _ignoreHdnPointer,
       ...cleanQuote
     } = obj;
@@ -3013,6 +3043,8 @@ function decodeStoreRowChunks(cells: string[]): DecodedStorePayload {
       isStandaloneBbgn: false,
       isStandaloneHdn: false,
       hdnDraft,
+      hdnDrafts,
+      hdnCompleted,
       hdnPointer,
     };
   } catch {
@@ -3024,10 +3056,111 @@ function decodeStoreRowChunks(cells: string[]): DecodedStorePayload {
       isStandaloneBbgn: false,
       isStandaloneHdn: false,
       hdnDraft: null,
+      hdnDrafts: [],
+      hdnCompleted: null,
       hdnPointer: null,
       corrupted: true,
     };
   }
+}
+
+function buildPreservedHdnPayloadAndMeta(
+  decoded: DecodedStorePayload,
+  indexParts: string[],
+  fallbackUpdatedAt: string
+): {
+  payloadFields: Record<string, unknown>;
+  hdnMeta:
+    | {
+        serial: string;
+        invoiceNumber: string;
+        invoiceDate: string;
+        updatedAt: string;
+        primaryRowId?: string;
+        count?: number;
+        totalAmount?: number;
+        completed?: boolean;
+      }
+    | undefined;
+} {
+  const existingHdnDrafts =
+    decoded.hdnDrafts.length > 0
+      ? decoded.hdnDrafts
+      : decoded.hdnDraft
+        ? [decoded.hdnDraft]
+        : [];
+  const existingHdn = existingHdnDrafts[existingHdnDrafts.length - 1] ?? decoded.hdnDraft;
+  const existingHdnPointer = decoded.hdnPointer;
+  const existingHdnCompleted =
+    decoded.hdnCompleted !== null
+      ? decoded.hdnCompleted
+      : (indexParts[21] ?? '').trim() === '0'
+        ? false
+        : (indexParts[21] ?? '').trim() === '1'
+          ? true
+          : null;
+  const existingHdnCountRaw = Number.parseInt((indexParts[19] ?? '').trim(), 10);
+  const existingHdnTotalRaw = Number.parseFloat((indexParts[20] ?? '').trim());
+  const computedHdnTotal =
+    existingHdnDrafts.length > 0
+      ? existingHdnDrafts.reduce((sum, h) => sum + computeHdnDraftGrandTotal(h), 0)
+      : Number.isFinite(existingHdnTotalRaw)
+        ? existingHdnTotalRaw
+        : undefined;
+  const existingHdnCount =
+    existingHdnDrafts.length > 0
+      ? existingHdnDrafts.length
+      : Number.isFinite(existingHdnCountRaw) && existingHdnCountRaw > 0
+        ? existingHdnCountRaw
+        : undefined;
+  const existingHdnPrimaryRowId = (
+    indexParts[18] ||
+    existingHdnPointer?.primaryRowId ||
+    ''
+  ).trim();
+  const hasHdn =
+    Boolean(existingHdn) ||
+    existingHdnDrafts.length > 0 ||
+    Boolean(existingHdnPointer) ||
+    indexParts[13] === '1';
+  const payloadFields: Record<string, unknown> = {
+    ...(existingHdn ? { __hdn: existingHdn } : {}),
+    ...(existingHdnDrafts.length > 0 ? { __hdns: existingHdnDrafts } : {}),
+    ...(existingHdnCompleted !== null ? { __hdnCompleted: existingHdnCompleted } : {}),
+    ...(existingHdnPointer ? { __hdnPointer: existingHdnPointer } : {}),
+  };
+  const hdnMeta = hasHdn
+    ? {
+        serial: (
+          indexParts[14] ||
+          existingHdn?.serial ||
+          existingHdnPointer?.serial ||
+          '1C26TYY'
+        ).trim(),
+        invoiceNumber: (
+          indexParts[15] ||
+          existingHdn?.invoiceNumber ||
+          existingHdnPointer?.invoiceNumber ||
+          ''
+        ).trim(),
+        invoiceDate: (
+          indexParts[16] ||
+          existingHdn?.invoiceDate ||
+          existingHdnPointer?.invoiceDate ||
+          ''
+        ).trim(),
+        updatedAt: (
+          indexParts[17] ||
+          existingHdnPointer?.updatedAt ||
+          fallbackUpdatedAt
+        ).trim(),
+        ...(existingHdnPrimaryRowId ? { primaryRowId: existingHdnPrimaryRowId } : {}),
+        ...(existingHdnCount !== undefined ? { count: existingHdnCount } : {}),
+        ...(computedHdnTotal !== undefined ? { totalAmount: computedHdnTotal } : {}),
+        ...(existingHdnCompleted !== null ? { completed: existingHdnCompleted } : {}),
+      }
+    : undefined;
+  return { payloadFields, hdnMeta };
 }
 
 function buildCompactStoreIndex(params: {
@@ -3052,6 +3185,9 @@ function buildCompactStoreIndex(params: {
     invoiceDate: string;
     updatedAt: string;
     primaryRowId?: string;
+    count?: number;
+    totalAmount?: number;
+    completed?: boolean;
   };
 }): string {
   const base = [
@@ -3084,8 +3220,19 @@ function buildCompactStoreIndex(params: {
     params.hdn.invoiceDate.replace(/\|/g, ' '),
     params.hdn.updatedAt.replace(/\|/g, ' '),
   ];
-  if (params.hdn.primaryRowId) {
-    hdnPart.push(params.hdn.primaryRowId.replace(/\|/g, ' '));
+  const hasTrailingHdnMeta =
+    params.hdn.count !== undefined ||
+    params.hdn.totalAmount !== undefined ||
+    params.hdn.completed !== undefined;
+  if (params.hdn.primaryRowId || hasTrailingHdnMeta) {
+    hdnPart.push((params.hdn.primaryRowId ?? '').replace(/\|/g, ' '));
+  }
+  if (hasTrailingHdnMeta) {
+    hdnPart.push(
+      params.hdn.count !== undefined ? String(Math.max(1, Math.round(params.hdn.count))) : '',
+      params.hdn.totalAmount !== undefined ? String(Math.round(params.hdn.totalAmount)) : '',
+      params.hdn.completed === false ? '0' : params.hdn.completed === true ? '1' : ''
+    );
   }
   return [...base, ...bbgnPart, ...hdnPart].join('|');
 }
@@ -3163,6 +3310,11 @@ export async function fetchArchivedQuoteIndexFromSheet(
       (indexParts[16] ?? '').trim() || (isStandaloneHdn ? (indexParts[1] ?? '').trim() : '');
     const hdnUpdatedAtRaw = (indexParts[17] ?? '').trim();
     const hdnPrimaryRowIdRaw = (indexParts[18] ?? '').trim();
+    const hdnCountRaw = Number.parseInt((indexParts[19] ?? '').trim(), 10);
+    const hdnTotalAmountRaw = Number.parseFloat((indexParts[20] ?? '').trim());
+    const hdnCompletedRaw = (indexParts[21] ?? '').trim();
+    const hdnCompletedParsed =
+      hdnCompletedRaw === '1' ? true : hdnCompletedRaw === '0' ? false : undefined;
 
     quotes.push({
       id,
@@ -3205,6 +3357,9 @@ export async function fetchArchivedQuoteIndexFromSheet(
             ...(hdnDateRaw ? { hdnDate: hdnDateRaw } : {}),
             hdnUpdatedAt: hdnUpdatedAtRaw || updatedAt,
             ...(hdnPrimaryRowIdRaw ? { hdnPrimaryRowId: hdnPrimaryRowIdRaw } : {}),
+            hdnCount: Number.isFinite(hdnCountRaw) && hdnCountRaw > 0 ? hdnCountRaw : 1,
+            ...(Number.isFinite(hdnTotalAmountRaw) ? { hdnTotalAmount: hdnTotalAmountRaw } : {}),
+            ...(hdnCompletedParsed !== undefined ? { hdnCompleted: hdnCompletedParsed } : {}),
           }
         : {}),
     });
@@ -3225,6 +3380,8 @@ export interface HydratedStoreQuoteDraft {
   bbgnDrafts?: BbgnDraft[];
   bbgnCompleted?: boolean;
   hdnDraft?: HdnDraft;
+  hdnDrafts?: HdnDraft[];
+  hdnCompleted?: boolean;
   hdnPointer?: HdnPointerMeta;
   isStandaloneBbgn?: boolean;
   isStandaloneHdn?: boolean;
@@ -3264,6 +3421,8 @@ function buildArchivedDraftResult(
       bbgnDrafts: decoded.bbgnDrafts,
       ...(decoded.bbgnCompleted !== null ? { bbgnCompleted: decoded.bbgnCompleted } : {}),
       ...(decoded.hdnDraft ? { hdnDraft: decoded.hdnDraft } : {}),
+      ...(decoded.hdnDrafts.length > 0 ? { hdnDrafts: decoded.hdnDrafts } : {}),
+      ...(decoded.hdnCompleted !== null ? { hdnCompleted: decoded.hdnCompleted } : {}),
       ...(decoded.hdnPointer ? { hdnPointer: decoded.hdnPointer } : {}),
       isStandaloneBbgn: true,
       isStandaloneHdn: false,
@@ -3294,6 +3453,8 @@ function buildArchivedDraftResult(
     return {
       draft: stubDraft,
       hdnDraft: decoded.hdnDraft,
+      hdnDrafts: [decoded.hdnDraft],
+      hdnCompleted: true,
       isStandaloneBbgn: false,
       isStandaloneHdn: true,
       rowNumber,
@@ -3312,6 +3473,8 @@ function buildArchivedDraftResult(
     ...(decoded.bbgnDrafts.length > 0 ? { bbgnDrafts: decoded.bbgnDrafts } : {}),
     ...(decoded.bbgnCompleted !== null ? { bbgnCompleted: decoded.bbgnCompleted } : {}),
     ...(decoded.hdnDraft ? { hdnDraft: decoded.hdnDraft } : {}),
+    ...(decoded.hdnDrafts.length > 0 ? { hdnDrafts: decoded.hdnDrafts } : {}),
+    ...(decoded.hdnCompleted !== null ? { hdnCompleted: decoded.hdnCompleted } : {}),
     ...(decoded.hdnPointer ? { hdnPointer: decoded.hdnPointer } : {}),
     isStandaloneBbgn: false,
     isStandaloneHdn: false,
@@ -3582,49 +3745,14 @@ export async function upsertArchivedQuoteToSheet(
       );
       const existingPayload = existingRowRes.values?.[0] ?? [];
       existingCellCount = 2 + existingPayload.length;
-      // Preserve any existing BBGN batches AND linked HĐN saved inside this quotation row!
+      // Preserve any existing BBGN batches AND linked HĐNs saved inside this quotation row!
       const decodedExisting = decodeStoreRowChunks(existingPayload.slice(1));
-      const existingHdn = decodedExisting.hdnDraft;
-      const existingHdnPointer = decodedExisting.hdnPointer;
-      const existingHdnPrimaryRowId = (
-        existingIndexParts[18] ||
-        existingHdnPointer?.primaryRowId ||
-        ''
-      ).trim();
-      const existingHdnMeta =
-        existingHdn || existingHdnPointer || existingIndexParts[13] === '1'
-          ? {
-              serial: (
-                existingIndexParts[14] ||
-                existingHdn?.serial ||
-                existingHdnPointer?.serial ||
-                '1C26TYY'
-              ).trim(),
-              invoiceNumber: (
-                existingIndexParts[15] ||
-                existingHdn?.invoiceNumber ||
-                existingHdnPointer?.invoiceNumber ||
-                ''
-              ).trim(),
-              invoiceDate: (
-                existingIndexParts[16] ||
-                existingHdn?.invoiceDate ||
-                existingHdnPointer?.invoiceDate ||
-                ''
-              ).trim(),
-              updatedAt: (
-                existingIndexParts[17] ||
-                existingHdnPointer?.updatedAt ||
-                quote.updatedAt
-              ).trim(),
-              ...(existingHdnPrimaryRowId ? { primaryRowId: existingHdnPrimaryRowId } : {}),
-            }
-          : undefined;
+      const { payloadFields: existingHdnPayloadFields, hdnMeta: existingHdnMeta } =
+        buildPreservedHdnPayloadAndMeta(decodedExisting, existingIndexParts, quote.updatedAt);
       if (
         decodedExisting.bbgnDraft ||
         decodedExisting.bbgnDrafts.length > 0 ||
-        existingHdn ||
-        existingHdnPointer
+        Object.keys(existingHdnPayloadFields).length > 0
       ) {
         const rawDrafts: BbgnDraft[] =
           decodedExisting.bbgnDrafts.length > 0
@@ -3664,8 +3792,7 @@ export async function upsertArchivedQuoteToSheet(
                 __bbgnCompleted: existingCompleted,
               }
             : {}),
-          ...(existingHdn ? { __hdn: existingHdn } : {}),
-          ...(existingHdnPointer ? { __hdnPointer: existingHdnPointer } : {}),
+          ...existingHdnPayloadFields,
         };
         chunks = encodePayloadChunks(preservedPayload);
         const bbgnMeta = latestExisting
@@ -4086,42 +4213,8 @@ export async function upsertBbgnToStoreSheet(params: {
             count: nextBatches.length,
             completed: resolvedCompleted,
           };
-      const existingHdn = decoded.hdnDraft;
-      const existingHdnPointer = decoded.hdnPointer;
-      const existingHdnPrimaryRowId = (
-        indexParts[18] ||
-        existingHdnPointer?.primaryRowId ||
-        ''
-      ).trim();
-      const existingHdnMeta =
-        existingHdn || existingHdnPointer || indexParts[13] === '1'
-          ? {
-              serial: (
-                indexParts[14] ||
-                existingHdn?.serial ||
-                existingHdnPointer?.serial ||
-                '1C26TYY'
-              ).trim(),
-              invoiceNumber: (
-                indexParts[15] ||
-                existingHdn?.invoiceNumber ||
-                existingHdnPointer?.invoiceNumber ||
-                ''
-              ).trim(),
-              invoiceDate: (
-                indexParts[16] ||
-                existingHdn?.invoiceDate ||
-                existingHdnPointer?.invoiceDate ||
-                ''
-              ).trim(),
-              updatedAt: (
-                indexParts[17] ||
-                existingHdnPointer?.updatedAt ||
-                bbgnRecord.updatedAt
-              ).trim(),
-              ...(existingHdnPrimaryRowId ? { primaryRowId: existingHdnPrimaryRowId } : {}),
-            }
-          : undefined;
+      const { payloadFields: existingHdnPayloadFields, hdnMeta: existingHdnMeta } =
+        buildPreservedHdnPayloadAndMeta(decoded, indexParts, bbgnRecord.updatedAt);
       const mergedPayload = decoded.isStandaloneBbgn
         ? {
             items: savedBatch.items,
@@ -4129,8 +4222,7 @@ export async function upsertBbgnToStoreSheet(params: {
             __bbgns: [savedBatch],
             __bbgnCompleted: resolvedCompleted,
             __standaloneBbgn: true,
-            ...(existingHdn ? { __hdn: existingHdn } : {}),
-            ...(existingHdnPointer ? { __hdnPointer: existingHdnPointer } : {}),
+            ...existingHdnPayloadFields,
           }
         : decoded.quoteDraft
           ? {
@@ -4138,8 +4230,7 @@ export async function upsertBbgnToStoreSheet(params: {
               __bbgn: latestBatch,
               __bbgns: nextBatches,
               __bbgnCompleted: resolvedCompleted,
-              ...(existingHdn ? { __hdn: existingHdn } : {}),
-              ...(existingHdnPointer ? { __hdnPointer: existingHdnPointer } : {}),
+              ...existingHdnPayloadFields,
             }
           : {
               items: latestBatch.items,
@@ -4147,8 +4238,7 @@ export async function upsertBbgnToStoreSheet(params: {
               __bbgns: nextBatches,
               __bbgnCompleted: resolvedCompleted,
               __standaloneBbgn: true,
-              ...(existingHdn ? { __hdn: existingHdn } : {}),
-              ...(existingHdnPointer ? { __hdnPointer: existingHdnPointer } : {}),
+              ...existingHdnPayloadFields,
             };
       const chunks = encodePayloadChunks(mergedPayload);
       const compactIndex = buildCompactStoreIndex({
@@ -4521,50 +4611,15 @@ export async function setQuoteBbgnCompletionInStoreSheet(params: {
   const decoded = decodeStoreRowChunks(matchedRowValues.slice(3));
   const latest = decoded.bbgnDrafts[decoded.bbgnDrafts.length - 1] ?? decoded.bbgnDraft;
   const nowIso = new Date().toISOString();
-  const existingHdn = decoded.hdnDraft;
-  const existingHdnPointer = decoded.hdnPointer;
-  const existingHdnPrimaryRowId = (
-    indexParts[18] ||
-    existingHdnPointer?.primaryRowId ||
-    ''
-  ).trim();
-  const existingHdnMeta =
-    existingHdn || existingHdnPointer || indexParts[13] === '1'
-      ? {
-          serial: (
-            indexParts[14] ||
-            existingHdn?.serial ||
-            existingHdnPointer?.serial ||
-            '1C26TYY'
-          ).trim(),
-          invoiceNumber: (
-            indexParts[15] ||
-            existingHdn?.invoiceNumber ||
-            existingHdnPointer?.invoiceNumber ||
-            ''
-          ).trim(),
-          invoiceDate: (
-            indexParts[16] ||
-            existingHdn?.invoiceDate ||
-            existingHdnPointer?.invoiceDate ||
-            ''
-          ).trim(),
-          updatedAt: (
-            indexParts[17] ||
-            existingHdnPointer?.updatedAt ||
-            nowIso
-          ).trim(),
-          ...(existingHdnPrimaryRowId ? { primaryRowId: existingHdnPrimaryRowId } : {}),
-        }
-      : undefined;
+  const { payloadFields: existingHdnPayloadFields, hdnMeta: existingHdnMeta } =
+    buildPreservedHdnPayloadAndMeta(decoded, indexParts, nowIso);
   const payload = decoded.quoteDraft
     ? {
         ...decoded.quoteDraft,
         ...(latest ? { __bbgn: latest } : {}),
         ...(decoded.bbgnDrafts.length > 0 ? { __bbgns: decoded.bbgnDrafts } : {}),
         __bbgnCompleted: completed,
-        ...(existingHdn ? { __hdn: existingHdn } : {}),
-        ...(existingHdnPointer ? { __hdnPointer: existingHdnPointer } : {}),
+        ...existingHdnPayloadFields,
       }
     : {
         items: latest?.items ?? [],
@@ -4572,8 +4627,7 @@ export async function setQuoteBbgnCompletionInStoreSheet(params: {
         ...(decoded.bbgnDrafts.length > 0 ? { __bbgns: decoded.bbgnDrafts } : {}),
         __bbgnCompleted: completed,
         __standaloneBbgn: decoded.isStandaloneBbgn,
-        ...(existingHdn ? { __hdn: existingHdn } : {}),
-        ...(existingHdnPointer ? { __hdnPointer: existingHdnPointer } : {}),
+        ...existingHdnPayloadFields,
       };
   const chunks = encodePayloadChunks(payload);
   const compactIndex = buildCompactStoreIndex({
@@ -4738,55 +4792,19 @@ export async function deleteBbgnBatchFromStoreSheet(params: {
   const nextCompleted = remaining.length > 0 ? Boolean(latest?.isDeliveryComplete) : false;
   const nowIso = new Date().toISOString();
 
-  const existingHdn = decoded.hdnDraft;
-  const existingHdnPointer = decoded.hdnPointer;
-  const existingHdnPrimaryRowId = (
-    indexParts[18] ||
-    existingHdnPointer?.primaryRowId ||
-    ''
-  ).trim();
-  const existingHdnMeta =
-    existingHdn || existingHdnPointer || indexParts[13] === '1'
-      ? {
-          serial: (
-            indexParts[14] ||
-            existingHdn?.serial ||
-            existingHdnPointer?.serial ||
-            '1C26TYY'
-          ).trim(),
-          invoiceNumber: (
-            indexParts[15] ||
-            existingHdn?.invoiceNumber ||
-            existingHdnPointer?.invoiceNumber ||
-            ''
-          ).trim(),
-          invoiceDate: (
-            indexParts[16] ||
-            existingHdn?.invoiceDate ||
-            existingHdnPointer?.invoiceDate ||
-            ''
-          ).trim(),
-          updatedAt: (
-            indexParts[17] ||
-            existingHdnPointer?.updatedAt ||
-            nowIso
-          ).trim(),
-          ...(existingHdnPrimaryRowId ? { primaryRowId: existingHdnPrimaryRowId } : {}),
-        }
-      : undefined;
+  const { payloadFields: existingHdnPayloadFields, hdnMeta: existingHdnMeta } =
+    buildPreservedHdnPayloadAndMeta(decoded, indexParts, nowIso);
   const payload = decoded.quoteDraft
     ? {
         ...decoded.quoteDraft,
         ...(latest ? { __bbgn: latest, __bbgns: remaining, __bbgnCompleted: nextCompleted } : {}),
-        ...(existingHdn ? { __hdn: existingHdn } : {}),
-        ...(existingHdnPointer ? { __hdnPointer: existingHdnPointer } : {}),
+        ...existingHdnPayloadFields,
       }
     : {
         items: latest?.items ?? [],
         ...(latest ? { __bbgn: latest, __bbgns: remaining, __bbgnCompleted: nextCompleted } : {}),
         __standaloneBbgn: decoded.isStandaloneBbgn,
-        ...(existingHdn ? { __hdn: existingHdn } : {}),
-        ...(existingHdnPointer ? { __hdnPointer: existingHdnPointer } : {}),
+        ...existingHdnPayloadFields,
       };
   const chunks = encodePayloadChunks(payload);
   const compactIndex = buildCompactStoreIndex({
@@ -5704,8 +5722,8 @@ export async function deleteHdnFromStoreSheet(
 
 /**
  * Updates the exact Báo giá row in `_TitanQuoteStore` (works for BOTH primary
- * and secondary/lookup spreadsheet links!) to attach or update `__hdn` while
- * preserving the quote draft and any linked BBGN batches intact.
+ * and secondary/lookup spreadsheet links!) to attach or update `__hdns` / `__hdn`
+ * and `__hdnCompleted` while preserving the quote draft and any linked BBGN batches intact.
  */
 export async function upsertHdnToQuoteStoreSheet(params: {
   spreadsheetUrlOrId: string;
@@ -5717,7 +5735,18 @@ export async function upsertHdnToQuoteStoreSheet(params: {
   expectedUpdatedAt?: string;
   allowOverwriteNewer?: boolean;
   storeSheetTitle?: string;
-}): Promise<{ rowNumber: number; updated: boolean; hdnDraft: HdnDraft }> {
+  replaceHdnKey?: string;
+  quoteTotalAmount?: number;
+  hdnCompletedOverride?: boolean;
+}): Promise<{
+  rowNumber: number;
+  updated: boolean;
+  hdnDraft: HdnDraft;
+  hdnDrafts: HdnDraft[];
+  hdnCount: number;
+  hdnTotalAmount: number;
+  hdnCompleted: boolean;
+}> {
   const {
     spreadsheetUrlOrId,
     accessToken,
@@ -5728,6 +5757,9 @@ export async function upsertHdnToQuoteStoreSheet(params: {
     expectedUpdatedAt,
     allowOverwriteNewer,
     storeSheetTitle,
+    replaceHdnKey,
+    quoteTotalAmount,
+    hdnCompletedOverride,
   } = params;
   const cleanId = targetQuoteId.startsWith('lookup-')
     ? targetQuoteId.slice('lookup-'.length)
@@ -5792,7 +5824,16 @@ export async function upsertHdnToQuoteStoreSheet(params: {
   }
 
   if (matchedRowNumber === null || !matchedRowValues) {
-    return { rowNumber: -1, updated: false, hdnDraft };
+    const fallbackTotal = computeHdnDraftGrandTotal(hdnDraft);
+    return {
+      rowNumber: -1,
+      updated: false,
+      hdnDraft,
+      hdnDrafts: [hdnDraft],
+      hdnCount: 1,
+      hdnTotalAmount: fallbackTotal,
+      hdnCompleted: hdnCompletedOverride ?? false,
+    };
   }
 
   const remoteUpdatedAt = (matchedRowValues[1] ?? '').trim();
@@ -5818,6 +5859,47 @@ export async function upsertHdnToQuoteStoreSheet(params: {
     sourceSheetUrl: spreadsheetUrlOrId,
   };
   const hdnForStorage = dedupeHdnDraftForStorage(savedHdn);
+
+  const existingHdns: HdnDraft[] =
+    decoded.hdnDrafts.length > 0
+      ? decoded.hdnDrafts
+      : decoded.hdnDraft
+        ? [decoded.hdnDraft]
+        : [];
+  const normReplaceKey = (replaceHdnKey ?? '').trim();
+  const nextIdentityKey = getHdnIdentityKey(savedHdn);
+  let matchedIdx = -1;
+  if (normReplaceKey) {
+    matchedIdx = existingHdns.findIndex((h) => getHdnIdentityKey(h) === normReplaceKey);
+  }
+  if (matchedIdx < 0 && nextIdentityKey) {
+    matchedIdx = existingHdns.findIndex((h) => getHdnIdentityKey(h) === nextIdentityKey);
+  }
+  const nextHdnsForStorage: HdnDraft[] =
+    matchedIdx >= 0
+      ? existingHdns.map((h, i) =>
+          i === matchedIdx ? hdnForStorage : dedupeHdnDraftForStorage(h)
+        )
+      : [...existingHdns.map((h) => dedupeHdnDraftForStorage(h)), hdnForStorage];
+  const nextHdnsHydrated: HdnDraft[] =
+    matchedIdx >= 0
+      ? existingHdns.map((h, i) => (i === matchedIdx ? savedHdn : h))
+      : [...existingHdns, savedHdn];
+  const latestHdnForStorage = nextHdnsForStorage[nextHdnsForStorage.length - 1] ?? hdnForStorage;
+  const hdnTotalAmount = nextHdnsHydrated.reduce(
+    (sum, h) => sum + computeHdnDraftGrandTotal(h),
+    0
+  );
+  const indexQuoteTotal = Number.parseFloat(indexParts[4] ?? '') || 0;
+  const effectiveQuoteTotal =
+    quoteTotalAmount !== undefined && quoteTotalAmount > 0 ? quoteTotalAmount : indexQuoteTotal;
+  const hdnCompleted =
+    hdnCompletedOverride !== undefined
+      ? hdnCompletedOverride
+      : effectiveQuoteTotal > 0
+        ? isHdnAmountFullyMatched(effectiveQuoteTotal, hdnTotalAmount)
+        : decoded.hdnCompleted ?? true;
+
   const latestBbgn = decoded.bbgnDrafts[decoded.bbgnDrafts.length - 1] ?? decoded.bbgnDraft;
   const mergedPayload = decoded.isStandaloneBbgn && latestBbgn
     ? {
@@ -5826,7 +5908,9 @@ export async function upsertHdnToQuoteStoreSheet(params: {
         __bbgns: decoded.bbgnDrafts.length > 0 ? decoded.bbgnDrafts : [latestBbgn],
         ...(decoded.bbgnCompleted !== null ? { __bbgnCompleted: decoded.bbgnCompleted } : {}),
         __standaloneBbgn: true,
-        __hdn: hdnForStorage,
+        __hdn: latestHdnForStorage,
+        __hdns: nextHdnsForStorage,
+        __hdnCompleted: hdnCompleted,
       }
     : decoded.quoteDraft
       ? {
@@ -5838,11 +5922,15 @@ export async function upsertHdnToQuoteStoreSheet(params: {
                 __bbgnCompleted: decoded.bbgnCompleted ?? true,
               }
             : {}),
-          __hdn: hdnForStorage,
+          __hdn: latestHdnForStorage,
+          __hdns: nextHdnsForStorage,
+          __hdnCompleted: hdnCompleted,
         }
       : {
-          items: hdnForStorage.items,
-          __hdn: hdnForStorage,
+          items: latestHdnForStorage.items,
+          __hdn: latestHdnForStorage,
+          __hdns: nextHdnsForStorage,
+          __hdnCompleted: hdnCompleted,
         };
 
   const hasBbgnMeta =
@@ -5871,13 +5959,16 @@ export async function upsertHdnToQuoteStoreSheet(params: {
     quoteDate: (indexParts[1] ?? savedHdn.invoiceDate).trim(),
     customerTaxCode: (indexParts[2] ?? savedHdn.customerTaxCode).trim(),
     customerName: (indexParts[3] ?? savedHdn.customerName).trim(),
-    totalAmount: Number.parseFloat(indexParts[4] ?? '') || 0,
+    totalAmount: indexQuoteTotal,
     ...(bbgnMeta ? { bbgn: bbgnMeta } : {}),
     hdn: {
-      serial: savedHdn.serial || '1C26TYY',
-      invoiceNumber: savedHdn.invoiceNumber || '',
-      invoiceDate: savedHdn.invoiceDate || '',
+      serial: latestHdnForStorage.serial || '1C26TYY',
+      invoiceNumber: latestHdnForStorage.invoiceNumber || '',
+      invoiceDate: latestHdnForStorage.invoiceDate || '',
       updatedAt,
+      count: nextHdnsHydrated.length,
+      totalAmount: hdnTotalAmount,
+      completed: hdnCompleted,
     },
   });
 
@@ -5910,7 +6001,244 @@ export async function upsertHdnToQuoteStoreSheet(params: {
       body: JSON.stringify({ values: [rowValues] }),
     }
   );
-  return { rowNumber: matchedRowNumber, updated: true, hdnDraft: savedHdn };
+  return {
+    rowNumber: matchedRowNumber,
+    updated: true,
+    hdnDraft: savedHdn,
+    hdnDrafts: nextHdnsHydrated,
+    hdnCount: nextHdnsHydrated.length,
+    hdnTotalAmount,
+    hdnCompleted,
+  };
+}
+
+/**
+ * Toggles the manual VAT completion flag (`__hdnCompleted` and compact index slot [21])
+ * on a Báo giá row inside `_TitanQuoteStore` while keeping all linked HĐNs and BBGNs intact.
+ */
+export async function setQuoteHdnCompletionInStoreSheet(params: {
+  spreadsheetUrlOrId: string;
+  accessToken: string;
+  targetQuote: { id: string; rowNumber?: number };
+  completed: boolean;
+  storeSheetTitle?: string;
+}): Promise<{
+  rowNumber: number;
+  hdnCompleted: boolean;
+  hdnCount: number;
+  hdnTotalAmount: number;
+  hdnDrafts: HdnDraft[];
+}> {
+  const { spreadsheetUrlOrId, accessToken, targetQuote, completed, storeSheetTitle } = params;
+  const cleanId = targetQuote.id.startsWith('lookup-')
+    ? targetQuote.id.slice('lookup-'.length)
+    : targetQuote.id;
+  const metadata = await getSpreadsheetMetadata(spreadsheetUrlOrId, accessToken);
+  const effectiveStoreTitle = (storeSheetTitle || '').trim() || HISTORY_STORE_SHEET_TITLE;
+  const normTarget = effectiveStoreTitle.normalize('NFC').toLocaleLowerCase('vi');
+  const storeTab = metadata.allTabs.find(
+    (t) => t.title.trim().normalize('NFC').toLocaleLowerCase('vi') === normTarget
+  );
+  if (!storeTab) {
+    throw new Error(`Không tìm thấy tab ${effectiveStoreTitle} trên Google Sheet.`);
+  }
+
+  interface RawValues {
+    values?: string[][];
+  }
+  const readLastCol = colIndexToLetter(Math.max(3, (storeTab.columnCount ?? 6) - 1));
+  let matchedRowNumber: number | null = null;
+  let matchedRowValues: string[] | null = null;
+
+  if (targetQuote.rowNumber && targetQuote.rowNumber >= 2) {
+    const rowRes = await sheetsFetch<RawValues>(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+        formatSheetRange(storeTab.title, `A${targetQuote.rowNumber}:${readLastCol}${targetQuote.rowNumber}`)
+      )}`,
+      accessToken
+    );
+    const row = rowRes.values?.[0];
+    if (row && (row[0] ?? '').trim() === cleanId) {
+      matchedRowNumber = targetQuote.rowNumber;
+      matchedRowValues = row;
+    }
+  }
+  if (matchedRowNumber === null) {
+    const idRes = await sheetsFetch<RawValues>(
+      `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+        formatSheetRange(storeTab.title, 'A:A')
+      )}`,
+      accessToken
+    );
+    const idRows = idRes.values ?? [];
+    for (let i = 1; i < idRows.length; i++) {
+      if ((idRows[i]?.[0] ?? '').trim() === cleanId) {
+        matchedRowNumber = i + 1;
+        break;
+      }
+    }
+    if (matchedRowNumber !== null) {
+      const rowRes = await sheetsFetch<RawValues>(
+        `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+          formatSheetRange(storeTab.title, `A${matchedRowNumber}:${readLastCol}${matchedRowNumber}`)
+        )}`,
+        accessToken
+      );
+      matchedRowValues = rowRes.values?.[0] ?? null;
+    }
+  }
+  if (matchedRowNumber === null || !matchedRowValues) {
+    throw new Error('Không tìm thấy dòng báo giá tương ứng trên _TitanQuoteStore.');
+  }
+
+  const indexParts = (matchedRowValues[2] ?? '').split('|');
+  const decoded = decodeStoreRowChunks(matchedRowValues.slice(3));
+  const hdnDrafts =
+    decoded.hdnDrafts.length > 0
+      ? decoded.hdnDrafts
+      : decoded.hdnDraft
+        ? [decoded.hdnDraft]
+        : [];
+  const latestHdn = hdnDrafts[hdnDrafts.length - 1] ?? decoded.hdnDraft;
+  const hdnTotalAmount =
+    hdnDrafts.length > 0
+      ? hdnDrafts.reduce((sum, h) => sum + computeHdnDraftGrandTotal(h), 0)
+      : Number.parseFloat((indexParts[20] ?? '').trim()) || 0;
+  const hdnCount = Math.max(1, hdnDrafts.length);
+  const nowIso = new Date().toISOString();
+  const latestBbgn = decoded.bbgnDrafts[decoded.bbgnDrafts.length - 1] ?? decoded.bbgnDraft;
+
+  const hdnDraftsForStorage = hdnDrafts.map((h) => dedupeHdnDraftForStorage(h));
+  const latestHdnForStorage = latestHdn ? dedupeHdnDraftForStorage(latestHdn) : null;
+  const payload = decoded.isStandaloneBbgn && latestBbgn
+    ? {
+        items: latestBbgn.items,
+        __bbgn: latestBbgn,
+        __bbgns: decoded.bbgnDrafts.length > 0 ? decoded.bbgnDrafts : [latestBbgn],
+        ...(decoded.bbgnCompleted !== null ? { __bbgnCompleted: decoded.bbgnCompleted } : {}),
+        __standaloneBbgn: true,
+        ...(latestHdnForStorage ? { __hdn: latestHdnForStorage } : {}),
+        ...(hdnDraftsForStorage.length > 0 ? { __hdns: hdnDraftsForStorage } : {}),
+        __hdnCompleted: completed,
+        ...(decoded.hdnPointer ? { __hdnPointer: decoded.hdnPointer } : {}),
+      }
+    : decoded.quoteDraft
+      ? {
+          ...decoded.quoteDraft,
+          ...(latestBbgn
+            ? {
+                __bbgn: latestBbgn,
+                __bbgns: decoded.bbgnDrafts.length > 0 ? decoded.bbgnDrafts : [latestBbgn],
+                __bbgnCompleted: decoded.bbgnCompleted ?? true,
+              }
+            : {}),
+          ...(latestHdnForStorage ? { __hdn: latestHdnForStorage } : {}),
+          ...(hdnDraftsForStorage.length > 0 ? { __hdns: hdnDraftsForStorage } : {}),
+          __hdnCompleted: completed,
+          ...(decoded.hdnPointer ? { __hdnPointer: decoded.hdnPointer } : {}),
+        }
+      : {
+          items: latestHdnForStorage?.items ?? [],
+          ...(latestHdnForStorage ? { __hdn: latestHdnForStorage } : {}),
+          ...(hdnDraftsForStorage.length > 0 ? { __hdns: hdnDraftsForStorage } : {}),
+          __hdnCompleted: completed,
+          ...(decoded.hdnPointer ? { __hdnPointer: decoded.hdnPointer } : {}),
+        };
+
+  const hasBbgnMeta =
+    Boolean((indexParts[5] ?? '').trim()) ||
+    Boolean((indexParts[6] ?? '').trim()) ||
+    Boolean(latestBbgn);
+  const bbgnMeta =
+    hasBbgnMeta && latestBbgn
+      ? {
+          bbgnNumber: (indexParts[5] ?? latestBbgn.bbgnNumber).trim(),
+          bbgnDate: (indexParts[6] ?? latestBbgn.bbgnDate).trim(),
+          hideUnitPrice: indexParts[7] === '1',
+          itemCount: Number.parseInt(indexParts[8] ?? '', 10) || latestBbgn.items.length,
+          totalAmount: Number.parseFloat(indexParts[9] ?? '') || 0,
+          updatedAt: (indexParts[10] ?? nowIso).trim(),
+          count:
+            Number.parseInt(indexParts[11] ?? '', 10) || Math.max(1, decoded.bbgnDrafts.length),
+          completed: decoded.bbgnCompleted ?? (indexParts[12] === '0' ? false : true),
+        }
+      : undefined;
+
+  const existingHdnPrimaryRowId = (
+    indexParts[18] ||
+    decoded.hdnPointer?.primaryRowId ||
+    ''
+  ).trim();
+  const compactIndex = buildCompactStoreIndex({
+    quoteNumber: (indexParts[0] ?? '').trim(),
+    quoteDate: (indexParts[1] ?? '').trim(),
+    customerTaxCode: (indexParts[2] ?? '').trim(),
+    customerName: (indexParts[3] ?? '').trim(),
+    totalAmount: Number.parseFloat(indexParts[4] ?? '') || 0,
+    ...(bbgnMeta ? { bbgn: bbgnMeta } : {}),
+    hdn: {
+      serial: (
+        indexParts[14] ||
+        latestHdn?.serial ||
+        decoded.hdnPointer?.serial ||
+        '1C26TYY'
+      ).trim(),
+      invoiceNumber: (
+        indexParts[15] ||
+        latestHdn?.invoiceNumber ||
+        decoded.hdnPointer?.invoiceNumber ||
+        ''
+      ).trim(),
+      invoiceDate: (
+        indexParts[16] ||
+        latestHdn?.invoiceDate ||
+        decoded.hdnPointer?.invoiceDate ||
+        ''
+      ).trim(),
+      updatedAt: nowIso,
+      ...(existingHdnPrimaryRowId ? { primaryRowId: existingHdnPrimaryRowId } : {}),
+      count: hdnCount,
+      totalAmount: hdnTotalAmount,
+      completed,
+    },
+  });
+
+  const chunks = encodePayloadChunks(payload);
+  const baseRowValues = [cleanId, matchedRowValues[1] ?? nowIso, compactIndex, ...chunks];
+  const rowValues =
+    matchedRowValues.length > baseRowValues.length
+      ? [
+          ...baseRowValues,
+          ...Array<string>(matchedRowValues.length - baseRowValues.length).fill(''),
+        ]
+      : baseRowValues;
+  const writeLastCol = colIndexToLetter(rowValues.length - 1);
+  if ((storeTab.columnCount ?? 0) < baseRowValues.length) {
+    await resizeSheetGrid(
+      metadata.spreadsheetId,
+      storeTab.sheetId,
+      Math.max(storeTab.rowCount ?? matchedRowNumber, matchedRowNumber),
+      baseRowValues.length,
+      accessToken
+    );
+  }
+  await sheetsFetch(
+    `${SHEETS_API_BASE}/${metadata.spreadsheetId}/values/${encodeURIComponent(
+      formatSheetRange(storeTab.title, `A${matchedRowNumber}:${writeLastCol}${matchedRowNumber}`)
+    )}?valueInputOption=RAW`,
+    accessToken,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ values: [rowValues] }),
+    }
+  );
+  return {
+    rowNumber: matchedRowNumber,
+    hdnCompleted: completed,
+    hdnCount,
+    hdnTotalAmount,
+    hdnDrafts,
+  };
 }
 
 /**
@@ -6005,6 +6333,13 @@ export async function upsertHdnPointerToQuoteStoreSheet(params: {
   const indexParts = (matchedRowValues[2] ?? '').split('|');
   const decoded = decodeStoreRowChunks(matchedRowValues.slice(3));
   const latestBbgn = decoded.bbgnDrafts[decoded.bbgnDrafts.length - 1] ?? decoded.bbgnDraft;
+  const existingHdns =
+    decoded.hdnDrafts.length > 0
+      ? decoded.hdnDrafts.map((h) => dedupeHdnDraftForStorage(h))
+      : decoded.hdnDraft
+        ? [dedupeHdnDraftForStorage(decoded.hdnDraft)]
+        : [];
+  const latestExistingHdn = existingHdns[existingHdns.length - 1] ?? null;
 
   const mergedPayload = decoded.isStandaloneBbgn && latestBbgn
     ? {
@@ -6013,6 +6348,9 @@ export async function upsertHdnPointerToQuoteStoreSheet(params: {
         __bbgns: decoded.bbgnDrafts.length > 0 ? decoded.bbgnDrafts : [latestBbgn],
         ...(decoded.bbgnCompleted !== null ? { __bbgnCompleted: decoded.bbgnCompleted } : {}),
         __standaloneBbgn: true,
+        ...(latestExistingHdn ? { __hdn: latestExistingHdn } : {}),
+        ...(existingHdns.length > 0 ? { __hdns: existingHdns } : {}),
+        ...(decoded.hdnCompleted !== null ? { __hdnCompleted: decoded.hdnCompleted } : {}),
         __hdnPointer: pointer,
       }
     : decoded.quoteDraft
@@ -6025,10 +6363,16 @@ export async function upsertHdnPointerToQuoteStoreSheet(params: {
                 __bbgnCompleted: decoded.bbgnCompleted ?? true,
               }
             : {}),
+          ...(latestExistingHdn ? { __hdn: latestExistingHdn } : {}),
+          ...(existingHdns.length > 0 ? { __hdns: existingHdns } : {}),
+          ...(decoded.hdnCompleted !== null ? { __hdnCompleted: decoded.hdnCompleted } : {}),
           __hdnPointer: pointer,
         }
       : {
           items: [],
+          ...(latestExistingHdn ? { __hdn: latestExistingHdn } : {}),
+          ...(existingHdns.length > 0 ? { __hdns: existingHdns } : {}),
+          ...(decoded.hdnCompleted !== null ? { __hdnCompleted: decoded.hdnCompleted } : {}),
           __hdnPointer: pointer,
         };
 
@@ -6053,6 +6397,11 @@ export async function upsertHdnPointerToQuoteStoreSheet(params: {
         }
       : undefined;
 
+  const existingTotal =
+    existingHdns.length > 0
+      ? decoded.hdnDrafts.reduce((sum, h) => sum + computeHdnDraftGrandTotal(h), 0)
+      : Number.parseFloat((indexParts[20] ?? '').trim());
+  const existingCount = Math.max(1, existingHdns.length);
   const compactIndex = buildCompactStoreIndex({
     quoteNumber: (indexParts[0] ?? '').trim(),
     quoteDate: (indexParts[1] ?? '').trim(),
@@ -6066,6 +6415,9 @@ export async function upsertHdnPointerToQuoteStoreSheet(params: {
       invoiceDate: pointer.invoiceDate || '',
       updatedAt: pointer.updatedAt || updatedAt,
       primaryRowId: pointer.primaryRowId,
+      ...(existingHdns.length > 0 ? { count: existingCount } : {}),
+      ...(Number.isFinite(existingTotal) ? { totalAmount: existingTotal } : {}),
+      ...(decoded.hdnCompleted !== null ? { completed: decoded.hdnCompleted } : {}),
     },
   });
 
@@ -6102,7 +6454,8 @@ export async function upsertHdnPointerToQuoteStoreSheet(params: {
 }
 
 /**
- * Removes `__hdn` / `__hdnPointer` from a Báo giá row inside `_TitanQuoteStore`
+ * Removes a single HĐN (when `targetHdnKey` matches and others remain) or clears
+ * all `__hdn` / `__hdns` / `__hdnPointer` fields from a Báo giá row inside `_TitanQuoteStore`
  * while keeping the Báo giá and any BBGN batches intact.
  */
 export async function clearHdnFromQuoteStoreSheet(params: {
@@ -6110,9 +6463,24 @@ export async function clearHdnFromQuoteStoreSheet(params: {
   accessToken: string;
   targetQuoteId: string;
   targetRowNumber?: number;
+  targetHdnKey?: string;
+  quoteTotalAmount?: number;
   storeSheetTitle?: string;
-}): Promise<{ updated: boolean }> {
-  const { spreadsheetUrlOrId, accessToken, targetQuoteId, targetRowNumber, storeSheetTitle } = params;
+}): Promise<{
+  updated: boolean;
+  remainingHdns: HdnDraft[];
+  hdnTotalAmount: number;
+  hdnCompleted: boolean | null;
+}> {
+  const {
+    spreadsheetUrlOrId,
+    accessToken,
+    targetQuoteId,
+    targetRowNumber,
+    targetHdnKey,
+    quoteTotalAmount,
+    storeSheetTitle,
+  } = params;
   const cleanId = targetQuoteId.startsWith('lookup-')
     ? targetQuoteId.slice('lookup-'.length)
     : targetQuoteId;
@@ -6122,7 +6490,9 @@ export async function clearHdnFromQuoteStoreSheet(params: {
   const storeTab = metadata.allTabs.find(
     (t) => t.title.trim().normalize('NFC').toLocaleLowerCase('vi') === normTarget
   );
-  if (!storeTab) return { updated: false };
+  if (!storeTab) {
+    return { updated: false, remainingHdns: [], hdnTotalAmount: 0, hdnCompleted: null };
+  }
 
   interface RawValues {
     values?: string[][];
@@ -6168,15 +6538,63 @@ export async function clearHdnFromQuoteStoreSheet(params: {
       matchedRowValues = rowRes.values?.[0] ?? null;
     }
   }
-  if (matchedRowNumber === null || !matchedRowValues) return { updated: false };
+  if (matchedRowNumber === null || !matchedRowValues) {
+    return { updated: false, remainingHdns: [], hdnTotalAmount: 0, hdnCompleted: null };
+  }
 
   const indexParts = (matchedRowValues[2] ?? '').split('|');
   const decoded = decodeStoreRowChunks(matchedRowValues.slice(3));
-  if (!decoded.hdnDraft && !decoded.hdnPointer && indexParts[13] !== '1') {
-    return { updated: false };
+  if (
+    !decoded.hdnDraft &&
+    decoded.hdnDrafts.length === 0 &&
+    !decoded.hdnPointer &&
+    indexParts[13] !== '1'
+  ) {
+    return { updated: false, remainingHdns: [], hdnTotalAmount: 0, hdnCompleted: null };
   }
+
+  const existingHdns =
+    decoded.hdnDrafts.length > 0
+      ? decoded.hdnDrafts
+      : decoded.hdnDraft
+        ? [decoded.hdnDraft]
+        : [];
+  const normTargetKey = (targetHdnKey ?? '').trim();
+  const remainingHdns =
+    normTargetKey && existingHdns.length > 1
+      ? existingHdns.filter((h) => getHdnIdentityKey(h) !== normTargetKey)
+      : normTargetKey && existingHdns.length === 1
+        ? existingHdns.filter((h) => getHdnIdentityKey(h) !== normTargetKey)
+        : [];
+  const finalRemaining =
+    normTargetKey && remainingHdns.length === existingHdns.length && existingHdns.length > 1
+      ? existingHdns.slice(0, -1)
+      : remainingHdns;
+  const remainingForStorage = finalRemaining.map((h) => dedupeHdnDraftForStorage(h));
+  const latestRemaining = remainingForStorage[remainingForStorage.length - 1] ?? null;
+  const nextTotalAmount = finalRemaining.reduce(
+    (sum, h) => sum + computeHdnDraftGrandTotal(h),
+    0
+  );
+  const indexQuoteTotal = Number.parseFloat(indexParts[4] ?? '') || 0;
+  const effectiveQuoteTotal =
+    quoteTotalAmount !== undefined && quoteTotalAmount > 0 ? quoteTotalAmount : indexQuoteTotal;
+  const nextCompleted =
+    finalRemaining.length > 0
+      ? effectiveQuoteTotal > 0
+        ? isHdnAmountFullyMatched(effectiveQuoteTotal, nextTotalAmount)
+        : decoded.hdnCompleted ?? false
+      : null;
+
   const latestBbgn = decoded.bbgnDrafts[decoded.bbgnDrafts.length - 1] ?? decoded.bbgnDraft;
   const nowIso = new Date().toISOString();
+  const hdnPayloadFields: Record<string, unknown> = latestRemaining
+    ? {
+        __hdn: latestRemaining,
+        __hdns: remainingForStorage,
+        __hdnCompleted: nextCompleted ?? false,
+      }
+    : {};
   const mergedPayload = decoded.isStandaloneBbgn && latestBbgn
     ? {
         items: latestBbgn.items,
@@ -6184,6 +6602,7 @@ export async function clearHdnFromQuoteStoreSheet(params: {
         __bbgns: decoded.bbgnDrafts.length > 0 ? decoded.bbgnDrafts : [latestBbgn],
         ...(decoded.bbgnCompleted !== null ? { __bbgnCompleted: decoded.bbgnCompleted } : {}),
         __standaloneBbgn: true,
+        ...hdnPayloadFields,
       }
     : decoded.quoteDraft
       ? {
@@ -6195,8 +6614,12 @@ export async function clearHdnFromQuoteStoreSheet(params: {
                 __bbgnCompleted: decoded.bbgnCompleted ?? true,
               }
             : {}),
+          ...hdnPayloadFields,
         }
-      : { items: [] };
+      : {
+          items: [],
+          ...hdnPayloadFields,
+        };
 
   const hasBbgnMeta =
     Boolean((indexParts[5] ?? '').trim()) ||
@@ -6222,8 +6645,21 @@ export async function clearHdnFromQuoteStoreSheet(params: {
     quoteDate: (indexParts[1] ?? '').trim(),
     customerTaxCode: (indexParts[2] ?? '').trim(),
     customerName: (indexParts[3] ?? '').trim(),
-    totalAmount: Number.parseFloat(indexParts[4] ?? '') || 0,
+    totalAmount: indexQuoteTotal,
     ...(bbgnMeta ? { bbgn: bbgnMeta } : {}),
+    ...(latestRemaining
+      ? {
+          hdn: {
+            serial: latestRemaining.serial || '1C26TYY',
+            invoiceNumber: latestRemaining.invoiceNumber || '',
+            invoiceDate: latestRemaining.invoiceDate || '',
+            updatedAt: nowIso,
+            count: finalRemaining.length,
+            totalAmount: nextTotalAmount,
+            completed: nextCompleted ?? false,
+          },
+        }
+      : {}),
   });
 
   const chunks = encodePayloadChunks(mergedPayload);
@@ -6246,7 +6682,12 @@ export async function clearHdnFromQuoteStoreSheet(params: {
       body: JSON.stringify({ values: [rowValues] }),
     }
   );
-  return { updated: true };
+  return {
+    updated: true,
+    remainingHdns: finalRemaining,
+    hdnTotalAmount: nextTotalAmount,
+    hdnCompleted: nextCompleted,
+  };
 }
 
 /**

@@ -196,9 +196,13 @@ export interface ArchivedQuotation {
   hdnNumber?: string;
   hdnDate?: string;
   hdnUpdatedAt?: string;
+  hdnCount?: number;
+  hdnTotalAmount?: number;
+  hdnCompleted?: boolean;
   hdnPrimaryRowId?: string;
   hdnPointer?: HdnPointerMeta;
   hdnDraft?: HdnDraft;
+  hdnDrafts?: HdnDraft[];
   isCorrupted?: boolean;
   corruptReason?: string;
 }

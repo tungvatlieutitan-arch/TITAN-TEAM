@@ -83,6 +83,7 @@ import {
   saveSystemConfigToSheet,
   setCustomerFirstBbgnDateIfEmpty,
   setQuoteBbgnCompletionInStoreSheet,
+  setQuoteHdnCompletionInStoreSheet,
   SheetsAuthError,
   SheetConflictError,
   sortUnifiedTabsInSpreadsheet,
@@ -213,6 +214,11 @@ import {
   initializeHdnItemLinks,
   reconcileHdnAfterSourceRemoval,
 } from './utils/hdnGrouping';
+import {
+  computeHdnDraftGrandTotal,
+  getHdnIdentityKey,
+  isHdnAmountFullyMatched,
+} from './utils/hdnStatus';
 import {
   buildAutoProductNameParts,
   formatDimensionsSummary,
@@ -816,6 +822,7 @@ export default function App() {
     updatedAt?: string;
     sourceSheetUrl?: string;
     isSecondary?: boolean;
+    hdnKey?: string;
   } | null>(null);
 
   useEffect(() => {
@@ -860,6 +867,22 @@ export default function App() {
   const [pdfPageMode, setPdfPageMode] = useState<'all' | 'custom'>('custom');
   const [pdfPageRangeInput, setPdfPageRangeInput] = useState<string>('1');
   const [pdfModalTotalPages, setPdfModalTotalPages] = useState<number>(1);
+  const [pdfModalCustomerFolder, setPdfModalCustomerFolder] = useState<string>('');
+  const [pdfModalFolderError, setPdfModalFolderError] = useState<string | null>(null);
+  const [pdfModalFolderBusy, setPdfModalFolderBusy] = useState<boolean>(false);
+  const [pdfModalCustomerInfo, setPdfModalCustomerInfo] = useState<{
+    customer: SavedCustomer | null;
+    companyName: string;
+    taxCode: string;
+    isAbsolutePath: boolean;
+    rawFolder: string;
+  }>({
+    customer: null,
+    companyName: '',
+    taxCode: '',
+    isAbsolutePath: false,
+    rawFolder: '',
+  });
   const pageBreakConfigRef = useRef<{ breaksPx: number[]; sourceHeightPx: number }>({
     breaksPx: [],
     sourceHeightPx: 0,
@@ -1769,7 +1792,13 @@ export default function App() {
   ): ArchivedQuotation[] => {
     const cachedById = new Map<string, ArchivedQuotation>();
     for (const c of cachedQuotes) {
-      if (c.draft || c.bbgnDraft || (c.bbgnDrafts && c.bbgnDrafts.length > 0) || c.hdnDraft) {
+      if (
+        c.draft ||
+        c.bbgnDraft ||
+        (c.bbgnDrafts && c.bbgnDrafts.length > 0) ||
+        c.hdnDraft ||
+        (c.hdnDrafts && c.hdnDrafts.length > 0)
+      ) {
         cachedById.set(c.id, c);
       }
     }
@@ -1782,7 +1811,7 @@ export default function App() {
           (prev.bbgnUpdatedAt === item.bbgnUpdatedAt || prev.updatedAt === item.updatedAt)
       );
       const keepHdnDraft = Boolean(
-        prev.hdnDraft &&
+        (prev.hdnDraft || (prev.hdnDrafts && prev.hdnDrafts.length > 0)) &&
           (prev.hdnUpdatedAt === item.hdnUpdatedAt || prev.updatedAt === item.updatedAt)
       );
       if (!keepDraft && !keepBbgnDraft && !keepHdnDraft) return item;
@@ -1794,6 +1823,15 @@ export default function App() {
           ? { bbgnDrafts: prev.bbgnDrafts }
           : {}),
         ...(keepHdnDraft && prev.hdnDraft ? { hdnDraft: prev.hdnDraft, hasHdn: true } : {}),
+        ...(keepHdnDraft && prev.hdnDrafts && prev.hdnDrafts.length > 0
+          ? { hdnDrafts: prev.hdnDrafts, hdnCount: prev.hdnDrafts.length }
+          : {}),
+        ...(keepHdnDraft && prev.hdnTotalAmount !== undefined
+          ? { hdnTotalAmount: prev.hdnTotalAmount }
+          : {}),
+        ...(keepHdnDraft && prev.hdnCompleted !== undefined
+          ? { hdnCompleted: prev.hdnCompleted }
+          : {}),
       };
     });
   };
@@ -1809,7 +1847,13 @@ export default function App() {
   const syncedHistoryLookupKeyRef = useRef<string>('');
 
   const stripQuoteToIndexOnly = (q: ArchivedQuotation): ArchivedQuotation => {
-    if (!q.draft && !q.bbgnDraft && !(q.bbgnDrafts && q.bbgnDrafts.length > 0) && !q.hdnDraft) {
+    if (
+      !q.draft &&
+      !q.bbgnDraft &&
+      !(q.bbgnDrafts && q.bbgnDrafts.length > 0) &&
+      !q.hdnDraft &&
+      !(q.hdnDrafts && q.hdnDrafts.length > 0)
+    ) {
       return q;
     }
     const {
@@ -1817,6 +1861,7 @@ export default function App() {
       bbgnDraft: _removedBbgn,
       bbgnDrafts: _removedBbgns,
       hdnDraft: _removedHdn,
+      hdnDrafts: _removedHdns,
       ...indexOnly
     } = q;
     return { ...indexOnly, itemCount: q.hasBbgn ? q.itemCount : 0 };
@@ -1831,7 +1876,11 @@ export default function App() {
       Boolean(q.bbgnDrafts && q.bbgnDrafts.length > 0) ||
       Boolean(q.bbgnDraft && (q.bbgnCount ?? 1) <= 1);
     const isPointerOnlyHdn = Boolean(q.hdnPrimaryRowId || q.hdnPointer);
-    const hasExpectedHdn = !q.hasHdn || Boolean(q.hdnDraft) || isPointerOnlyHdn;
+    const hasExpectedHdn =
+      !q.hasHdn ||
+      isPointerOnlyHdn ||
+      Boolean(q.hdnDrafts && q.hdnDrafts.length > 0) ||
+      Boolean(q.hdnDraft && (q.hdnCount ?? 1) <= 1);
     return hasExpectedBatches && hasExpectedHdn;
   };
 
@@ -1847,6 +1896,16 @@ export default function App() {
         : loaded.bbgnDraft
           ? [loaded.bbgnDraft]
           : [];
+    const resolvedHdns =
+      loaded.hdnDrafts && loaded.hdnDrafts.length > 0
+        ? loaded.hdnDrafts
+        : loaded.hdnDraft
+          ? [loaded.hdnDraft]
+          : [];
+    const resolvedHdnTotal =
+      resolvedHdns.length > 0
+        ? resolvedHdns.reduce((sum, h) => sum + computeHdnDraftGrandTotal(h), 0)
+        : base.hdnTotalAmount;
     return {
       ...base,
       rowNumber: loaded.rowNumber,
@@ -1863,6 +1922,11 @@ export default function App() {
         : {}),
       ...(loaded.bbgnCompleted !== undefined ? { bbgnCompleted: loaded.bbgnCompleted } : {}),
       ...(loaded.hdnDraft ? { hdnDraft: loaded.hdnDraft, hasHdn: true } : {}),
+      ...(resolvedHdns.length > 0
+        ? { hdnDrafts: resolvedHdns, hdnCount: resolvedHdns.length, hasHdn: true }
+        : {}),
+      ...(resolvedHdnTotal !== undefined ? { hdnTotalAmount: resolvedHdnTotal } : {}),
+      ...(loaded.hdnCompleted !== undefined ? { hdnCompleted: loaded.hdnCompleted } : {}),
       ...(loaded.hdnPointer
         ? {
             hdnPointer: loaded.hdnPointer,
@@ -2096,6 +2160,12 @@ export default function App() {
           }
         }
         if (q.hasHdn || q.recordType === 'hdn') {
+          if (q.hdnDrafts && q.hdnDrafts.length > 0) {
+            for (const h of q.hdnDrafts) {
+              const key = getHdnIdentityKey(h);
+              if (key) validHdnSigs.add(key);
+            }
+          }
           const s = (q.hdnSerial || q.hdnDraft?.serial || '1C26TYY').trim().toUpperCase();
           const n = (q.hdnNumber || q.hdnDraft?.invoiceNumber || (q.recordType === 'hdn' ? q.quoteNumber : ''))
             .trim()
@@ -2363,7 +2433,10 @@ export default function App() {
         Boolean(archived.bbgnDraft && (archived.bbgnCount ?? 1) <= 1);
       const isPointerOnlyHdn = Boolean(archived.hdnPrimaryRowId || archived.hdnPointer);
       const hasExpectedHdn =
-        !archived.hasHdn || Boolean(archived.hdnDraft) || isPointerOnlyHdn;
+        !archived.hasHdn ||
+        isPointerOnlyHdn ||
+        Boolean(archived.hdnDrafts && archived.hdnDrafts.length > 0) ||
+        Boolean(archived.hdnDraft && (archived.hdnCount ?? 1) <= 1);
       if (
         (archived.recordType === 'bbgn' && archived.bbgnDraft) ||
         (archived.recordType === 'hdn' && archived.hdnDraft) ||
@@ -2408,6 +2481,16 @@ export default function App() {
             : loaded.bbgnDraft
               ? [loaded.bbgnDraft]
               : [];
+        const resolvedHdns =
+          loaded.hdnDrafts && loaded.hdnDrafts.length > 0
+            ? loaded.hdnDrafts
+            : loaded.hdnDraft
+              ? [loaded.hdnDraft]
+              : [];
+        const resolvedHdnTotal =
+          resolvedHdns.length > 0
+            ? resolvedHdns.reduce((sum, h) => sum + computeHdnDraftGrandTotal(h), 0)
+            : archived.hdnTotalAmount;
         const hydrated: ArchivedQuotation = {
           ...archived,
           rowNumber: loaded.rowNumber,
@@ -2424,6 +2507,11 @@ export default function App() {
             : {}),
           ...(loaded.bbgnCompleted !== undefined ? { bbgnCompleted: loaded.bbgnCompleted } : {}),
           ...(loaded.hdnDraft ? { hdnDraft: loaded.hdnDraft, hasHdn: true } : {}),
+          ...(resolvedHdns.length > 0
+            ? { hdnDrafts: resolvedHdns, hdnCount: resolvedHdns.length, hasHdn: true }
+            : {}),
+          ...(resolvedHdnTotal !== undefined ? { hdnTotalAmount: resolvedHdnTotal } : {}),
+          ...(loaded.hdnCompleted !== undefined ? { hdnCompleted: loaded.hdnCompleted } : {}),
           ...(loaded.hdnPointer
             ? {
                 hdnPointer: loaded.hdnPointer,
@@ -2453,6 +2541,13 @@ export default function App() {
                     ? { bbgnCompleted: loaded.bbgnCompleted }
                     : {}),
                   ...(loaded.hdnDraft ? { hdnDraft: loaded.hdnDraft, hasHdn: true } : {}),
+                  ...(resolvedHdns.length > 0
+                    ? { hdnDrafts: resolvedHdns, hdnCount: resolvedHdns.length, hasHdn: true }
+                    : {}),
+                  ...(resolvedHdnTotal !== undefined ? { hdnTotalAmount: resolvedHdnTotal } : {}),
+                  ...(loaded.hdnCompleted !== undefined
+                    ? { hdnCompleted: loaded.hdnCompleted }
+                    : {}),
                   ...(loaded.hdnPointer
                     ? {
                         hdnPointer: loaded.hdnPointer,
@@ -2704,100 +2799,124 @@ export default function App() {
     for (const q of mergedArchivedQuotes) {
       const isStandalone = q.recordType === 'hdn' || q.id.startsWith('hdn|');
       if (!isStandalone && !q.hasHdn) continue;
-      // Skip pointer-only secondary BG rows — the primary row holds the full HĐN record
-      if (!isStandalone && (q.hdnPrimaryRowId || q.hdnPointer) && !q.hdnDraft) continue;
+      // Skip pointer-only secondary BG rows — the primary row holds the full HĐN record(s)
+      const draftsToEmit: Array<HdnDraft | undefined> =
+        !isStandalone && q.hdnDrafts && q.hdnDrafts.length > 0
+          ? q.hdnDrafts
+          : q.hdnDraft
+            ? [q.hdnDraft]
+            : isStandalone || !(q.hdnPrimaryRowId || q.hdnPointer)
+              ? [undefined]
+              : [];
+      if (draftsToEmit.length === 0) continue;
 
       const rawId = q.id.startsWith('lookup-') ? q.id.slice('lookup-'.length) : q.id;
-      const d = q.hdnDraft;
-      const hdnId = isStandalone
-        ? rawId
-        : d
-          ? buildArchivedHdnId(d)
-          : `hdn-row|${rawId}`;
-      const localMatch =
-        localHdnById.get(hdnId) ||
-        localHdnById.get(rawId) ||
-        localHdnByPrimaryRowId.get(rawId);
-      const serial = (
-        d?.serial ||
-        q.hdnSerial ||
-        localMatch?.serial ||
-        localMatch?.draft?.serial ||
-        '1C26TYY'
-      ).trim();
-      const invoiceNumber = (
-        d?.invoiceNumber ||
-        q.hdnNumber ||
-        localMatch?.invoiceNumber ||
-        localMatch?.draft?.invoiceNumber ||
-        (isStandalone ? q.quoteNumber : '') ||
-        ''
-      ).trim();
-      const invoiceDate = (
-        d?.invoiceDate ||
-        q.hdnDate ||
-        localMatch?.invoiceDate ||
-        localMatch?.draft?.invoiceDate ||
-        q.quoteDate ||
-        ''
-      ).trim();
-      const sig = makeSig(serial, invoiceNumber, invoiceDate);
-      if (seenIds.has(hdnId) || seenIds.has(rawId) || (sig && seenSigs.has(sig))) continue;
-      seenIds.add(hdnId);
-      seenIds.add(rawId);
-      if (sig) seenSigs.add(sig);
+      for (let dIdx = 0; dIdx < draftsToEmit.length; dIdx++) {
+        const d = draftsToEmit[dIdx];
+        const baseHdnId = isStandalone
+          ? rawId
+          : d
+            ? buildArchivedHdnId(d)
+            : `hdn-row|${rawId}`;
+        const hdnId =
+          !isStandalone && draftsToEmit.length > 1 && seenIds.has(baseHdnId)
+            ? `${baseHdnId}#${dIdx + 1}`
+            : baseHdnId;
+        const localMatch =
+          localHdnById.get(hdnId) ||
+          localHdnById.get(baseHdnId) ||
+          (draftsToEmit.length === 1
+            ? localHdnById.get(rawId) || localHdnByPrimaryRowId.get(rawId)
+            : undefined);
+        const serial = (
+          d?.serial ||
+          q.hdnSerial ||
+          localMatch?.serial ||
+          localMatch?.draft?.serial ||
+          '1C26TYY'
+        ).trim();
+        const invoiceNumber = (
+          d?.invoiceNumber ||
+          (draftsToEmit.length === 1 ? q.hdnNumber : '') ||
+          localMatch?.invoiceNumber ||
+          localMatch?.draft?.invoiceNumber ||
+          (isStandalone ? q.quoteNumber : '') ||
+          ''
+        ).trim();
+        const invoiceDate = (
+          d?.invoiceDate ||
+          (draftsToEmit.length === 1 ? q.hdnDate : '') ||
+          localMatch?.invoiceDate ||
+          localMatch?.draft?.invoiceDate ||
+          q.quoteDate ||
+          ''
+        ).trim();
+        const sig = makeSig(serial, invoiceNumber, invoiceDate);
+        if (seenIds.has(hdnId) || (sig && seenSigs.has(sig))) continue;
+        seenIds.add(hdnId);
+        if (draftsToEmit.length === 1) seenIds.add(rawId);
+        if (sig) seenSigs.add(sig);
 
-      const resolvedDraft = d ?? localMatch?.draft;
-      const totals = resolvedDraft
-        ? computeHdnDocumentTotals(resolvedDraft.items, resolvedDraft.vatRate)
-        : null;
-      const sourceQuotes =
-        resolvedDraft?.sourceQuotes && resolvedDraft.sourceQuotes.length > 0
-          ? resolvedDraft.sourceQuotes
-          : localMatch?.sourceQuotes;
-      const sourceQuoteNumber =
-        resolvedDraft?.sourceQuoteNumber ||
-        sourceQuotes?.map((sq) => sq.sourceQuoteNumber).filter(Boolean).join(', ') ||
-        localMatch?.sourceQuoteNumber ||
-        (!isStandalone ? q.quoteNumber : '');
-      const sourceQuoteKey =
-        resolvedDraft?.sourceQuoteKey ||
-        sourceQuotes?.[0]?.sourceQuoteKey ||
-        localMatch?.sourceQuoteKey ||
-        (!isStandalone ? `${q.quoteDate}||${q.quoteNumber.trim().toLocaleUpperCase('vi')}` : '');
+        const resolvedDraft = d ?? localMatch?.draft;
+        const totals = resolvedDraft
+          ? computeHdnDocumentTotals(resolvedDraft.items, resolvedDraft.vatRate)
+          : null;
+        const sourceQuotes =
+          resolvedDraft?.sourceQuotes && resolvedDraft.sourceQuotes.length > 0
+            ? resolvedDraft.sourceQuotes
+            : localMatch?.sourceQuotes;
+        const sourceQuoteNumber =
+          resolvedDraft?.sourceQuoteNumber ||
+          sourceQuotes?.map((sq) => sq.sourceQuoteNumber).filter(Boolean).join(', ') ||
+          localMatch?.sourceQuoteNumber ||
+          (!isStandalone ? q.quoteNumber : '');
+        const sourceQuoteKey =
+          resolvedDraft?.sourceQuoteKey ||
+          sourceQuotes?.[0]?.sourceQuoteKey ||
+          localMatch?.sourceQuoteKey ||
+          (!isStandalone ? `${q.quoteDate}||${q.quoteNumber.trim().toLocaleUpperCase('vi')}` : '');
 
-      const sourceBbgnBatchId =
-        resolvedDraft?.sourceBbgnBatchId ||
-        sourceQuotes?.find((sq) => sq.sourceBbgnBatchId)?.sourceBbgnBatchId ||
-        localMatch?.sourceBbgnBatchId;
-      const sourceBbgnNumber =
-        resolvedDraft?.sourceBbgnNumber ||
-        sourceQuotes?.find((sq) => sq.sourceBbgnNumber)?.sourceBbgnNumber ||
-        localMatch?.sourceBbgnNumber;
+        const sourceBbgnBatchId =
+          resolvedDraft?.sourceBbgnBatchId ||
+          sourceQuotes?.find((sq) => sq.sourceBbgnBatchId)?.sourceBbgnBatchId ||
+          localMatch?.sourceBbgnBatchId;
+        const sourceBbgnNumber =
+          resolvedDraft?.sourceBbgnNumber ||
+          sourceQuotes?.find((sq) => sq.sourceBbgnNumber)?.sourceBbgnNumber ||
+          localMatch?.sourceBbgnNumber;
 
-      out.push({
-        id: hdnId,
-        ...(q.rowNumber !== undefined ? { rowNumber: q.rowNumber } : {}),
-        ...(q.sourceSheetUrl ? { sourceSheetUrl: q.sourceSheetUrl } : {}),
-        updatedAt: q.hdnUpdatedAt || localMatch?.updatedAt || q.updatedAt,
-        serial,
-        invoiceNumber,
-        invoiceDate,
-        customerName: resolvedDraft?.customerName || localMatch?.customerName || q.customerName || '',
-        customerTaxCode:
-          resolvedDraft?.customerTaxCode || localMatch?.customerTaxCode || q.customerTaxCode || '',
-        itemCount: resolvedDraft?.items.length ?? localMatch?.itemCount ?? q.itemCount,
-        totalAmount: totals ? totals.grandTotal : localMatch?.totalAmount ?? q.totalAmount,
-        isStandalone,
-        primaryRowId: rawId,
-        ...(sourceQuoteNumber ? { sourceQuoteNumber } : {}),
-        ...(sourceQuoteKey ? { sourceQuoteKey } : {}),
-        ...(sourceBbgnBatchId ? { sourceBbgnBatchId } : {}),
-        ...(sourceBbgnNumber ? { sourceBbgnNumber } : {}),
-        ...(!isStandalone ? { sourceArchivedId: q.id } : {}),
-        ...(sourceQuotes ? { sourceQuotes } : {}),
-        ...(resolvedDraft ? { draft: resolvedDraft } : {}),
-      });
+        out.push({
+          id: hdnId,
+          ...(q.rowNumber !== undefined ? { rowNumber: q.rowNumber } : {}),
+          ...(q.sourceSheetUrl ? { sourceSheetUrl: q.sourceSheetUrl } : {}),
+          updatedAt: q.hdnUpdatedAt || localMatch?.updatedAt || q.updatedAt,
+          serial,
+          invoiceNumber,
+          invoiceDate,
+          customerName:
+            resolvedDraft?.customerName || localMatch?.customerName || q.customerName || '',
+          customerTaxCode:
+            resolvedDraft?.customerTaxCode ||
+            localMatch?.customerTaxCode ||
+            q.customerTaxCode ||
+            '',
+          itemCount: resolvedDraft?.items.length ?? localMatch?.itemCount ?? q.itemCount,
+          totalAmount: totals
+            ? totals.grandTotal
+            : draftsToEmit.length === 1 && q.hdnTotalAmount !== undefined && q.hdnTotalAmount > 0
+              ? q.hdnTotalAmount
+              : localMatch?.totalAmount ?? q.totalAmount,
+          isStandalone,
+          primaryRowId: rawId,
+          ...(sourceQuoteNumber ? { sourceQuoteNumber } : {}),
+          ...(sourceQuoteKey ? { sourceQuoteKey } : {}),
+          ...(sourceBbgnBatchId ? { sourceBbgnBatchId } : {}),
+          ...(sourceBbgnNumber ? { sourceBbgnNumber } : {}),
+          ...(!isStandalone ? { sourceArchivedId: q.id } : {}),
+          ...(sourceQuotes ? { sourceQuotes } : {}),
+          ...(resolvedDraft ? { draft: resolvedDraft } : {}),
+        });
+      }
     }
 
     // Merge legacy _TitanHdnStore records (or offline localStorage cache before Sheet sync) without resurrecting deleted rows
@@ -4152,6 +4271,35 @@ export default function App() {
     }, 50);
   }
 
+  function getActiveExportDocInfo() {
+    const isBbgn = activeTab === 'bbgn';
+    const isHdn = activeTab === 'hdn';
+    const isDntt = activeTab === 'dntt';
+    return {
+      customerId: isDntt
+        ? dnttDraft.customerId
+        : isHdn
+          ? hdnDraft.customerId
+          : isBbgn
+            ? bbgnDraft.customerId
+            : quoteDraft.customerId,
+      taxCode: isDntt
+        ? dnttDraft.customerTaxCode
+        : isHdn
+          ? hdnDraft.customerTaxCode
+          : isBbgn
+            ? bbgnDraft.customerTaxCode
+            : quoteDraft.customerTaxCode,
+      companyName: isDntt
+        ? dnttDraft.customerName
+        : isHdn
+          ? hdnDraft.customerName
+          : isBbgn
+            ? bbgnDraft.customerName
+            : quoteDraft.customerName,
+    };
+  }
+
   function openPdfPageSelectModal() {
     const isBbgn = activeTab === 'bbgn';
     const isHdn = activeTab === 'hdn';
@@ -4188,18 +4336,32 @@ export default function App() {
     const validBreaks = breaksPx.filter((b) => b > 10 && b < effectiveHeight - 8);
     const totalPages = validBreaks.length + 1;
 
-    if (totalPages <= 1) {
-      void handleExportQuotationPdf();
-      return;
-    }
+    const docInfo = getActiveExportDocInfo();
+    const folderInfo = resolveCustomerFolderInfoForDoc(docInfo);
+    setPdfModalCustomerInfo({
+      customer: folderInfo.customer ?? null,
+      companyName: folderInfo.customer?.companyName || docInfo.companyName || '',
+      taxCode: folderInfo.customer?.taxCode || docInfo.taxCode || '',
+      isAbsolutePath: folderInfo.isAbsolutePath,
+      rawFolder: folderInfo.rawFolder,
+    });
+    setPdfModalCustomerFolder(
+      folderInfo.isAbsolutePath ? '' : folderInfo.normalizedFolder || folderInfo.rawFolder
+    );
+    setPdfModalFolderError(
+      folderInfo.isAbsolutePath
+        ? `Giá trị cũ đang là đường dẫn đầy đủ ("${folderInfo.rawFolder}"). Vui lòng nhập chỉ tên thư mục con nằm trong thư mục lưu trữ gốc.`
+        : null
+    );
+    setPdfModalFolderBusy(false);
 
     setPdfModalTotalPages(totalPages);
-    setPdfPageMode('custom');
+    setPdfPageMode(totalPages <= 1 ? 'all' : 'custom');
     setPdfPageRangeInput('1');
     setIsPdfPageModalOpen(true);
   }
 
-  async function handleExportQuotationPdf(selectedPages?: number[]) {
+  async function handleExportQuotationPdf(selectedPages?: number[], folderOverride?: string) {
     const isBbgn = activeTab === 'bbgn';
     const isHdn = activeTab === 'hdn';
     const isDntt = activeTab === 'dntt';
@@ -4279,7 +4441,12 @@ export default function App() {
     };
     activeExportDocRef.current = activeDocInfo;
     const customerFolderInfo = resolveCustomerFolderInfoForDoc(activeDocInfo);
-    setLastExportCustomerFolder(customerFolderInfo.normalizedFolder || customerFolderInfo.rawFolder || null);
+    const effectiveOverride = folderOverride?.trim()
+      ? splitRelativeFolderSegments(folderOverride).join('\\')
+      : undefined;
+    setLastExportCustomerFolder(
+      effectiveOverride || customerFolderInfo.normalizedFolder || customerFolderInfo.rawFolder || null
+    );
     try {
       const fileName = await exportElementToA4Pdf(targetEl, docNumber, {
         pageBreakPositionsPx: breaksPx,
@@ -4289,7 +4456,7 @@ export default function App() {
         ...(exportRootHandle
           ? {
               customSave: (blob, name) =>
-                saveExportedBlobWithFolder(blob, name, activeDocInfo),
+                saveExportedBlobWithFolder(blob, name, activeDocInfo, effectiveOverride),
             }
           : {}),
         onExported: (preview) =>
@@ -4498,7 +4665,8 @@ export default function App() {
       customerId?: string | null;
       taxCode?: string;
       companyName?: string;
-    }
+    },
+    folderOverride?: string
   ): Promise<boolean> {
     if (!exportRootHandle) {
       triggerBrowserDownload(blob, fileName);
@@ -4514,10 +4682,14 @@ export default function App() {
       return true;
     }
     const folderInfo = resolveCustomerFolderInfoForDoc(docInfo);
-    if (folderInfo.normalizedFolder) {
+    const cleanedOverride = folderOverride?.trim()
+      ? splitRelativeFolderSegments(folderOverride).join('\\')
+      : '';
+    const targetFolder = cleanedOverride || folderInfo.normalizedFolder;
+    if (targetFolder) {
       return saveToSubfolderOrPromptCreate(
         exportRootHandle,
-        folderInfo.normalizedFolder,
+        targetFolder,
         fileName,
         blob
       );
@@ -6179,6 +6351,100 @@ export default function App() {
     saveArchivedBbgnsToStorage(nextLocal, MAX_LOCAL_ARCHIVED_BBGNS);
   }
 
+  async function handleToggleQuoteHdnCompleted(archived: ArchivedQuotation, completed: boolean) {
+    const cleanId = archived.id.startsWith('lookup-')
+      ? archived.id.slice('lookup-'.length)
+      : archived.id;
+    const isSecondary =
+      archived.id.startsWith('lookup-') &&
+      !archivedQuotesRef.current.some((q) => q.id === archived.id);
+    const targetSheetUrl = (
+      archived.sourceSheetUrl ||
+      (isSecondary ? historyLookupSheetUrl.trim() : historyStoreSheetUrl.trim())
+    ).trim();
+    const storeSheetTitle =
+      archived.sourceStoreTab ||
+      (isSecondary ? historyLookupTab.trim() || historyStoreTab : historyStoreTab);
+
+    if (accessToken && targetSheetUrl) {
+      setIsSavingHdn(true);
+      try {
+        const res = await setQuoteHdnCompletionInStoreSheet({
+          spreadsheetUrlOrId: targetSheetUrl,
+          accessToken,
+          targetQuote: {
+            id: cleanId,
+            ...(archived.rowNumber !== undefined ? { rowNumber: archived.rowNumber } : {}),
+          },
+          completed,
+          storeSheetTitle,
+        });
+        const updateList = (list: ArchivedQuotation[]) =>
+          list.map((q) =>
+            q.id === cleanId || q.id === archived.id
+              ? {
+                  ...q,
+                  rowNumber: res.rowNumber,
+                  hdnCompleted: res.hdnCompleted,
+                  hdnCount: res.hdnCount,
+                  hdnTotalAmount: res.hdnTotalAmount,
+                  ...(res.hdnDrafts.length > 0 ? { hdnDrafts: res.hdnDrafts } : {}),
+                }
+              : q
+          );
+        if (isSecondary) {
+          const nextLookup = updateList(historyLookupQuotesRef.current);
+          historyLookupQuotesRef.current = nextLookup;
+          setHistoryLookupQuotes(nextLookup);
+        } else {
+          const nextPrimary = updateList(archivedQuotesRef.current);
+          archivedQuotesRef.current = nextPrimary;
+          setArchivedQuotes(nextPrimary);
+          saveArchivedQuotesToStorage(
+            nextPrimary,
+            historyStoreSheetUrl.trim()
+              ? MAX_CACHED_ARCHIVED_QUOTES_WITH_SHEET
+              : MAX_LOCAL_ARCHIVED_QUOTES
+          );
+        }
+        notifyRemoteSync('orders');
+        setHdnStatus({
+          kind: 'success',
+          text: completed
+            ? `Đã đánh dấu "Đã xuất VAT đủ" cho báo giá "${archived.quoteNumber}".`
+            : `Đã bỏ đánh dấu "Đã xuất VAT đủ" cho báo giá "${archived.quoteNumber}".`,
+        });
+      } catch (err) {
+        if (err instanceof SheetsAuthError) {
+          clearCachedAccessToken();
+          setAccessToken(null);
+          setNeedsAuth(true);
+        }
+        const errMsg = err instanceof Error ? err.message : 'lỗi kết nối';
+        const isPermissionErr = isSecondary && /403|permission/i.test(errMsg);
+        setHdnStatus({
+          kind: 'error',
+          text: isPermissionErr
+            ? 'Tài khoản Google chưa có quyền chỉnh sửa file link phụ để đổi trạng thái VAT.'
+            : `Không cập nhật được trạng thái VAT trên Sheet: ${errMsg}.`,
+        });
+      } finally {
+        setIsSavingHdn(false);
+      }
+      return;
+    }
+
+    const updateOffline = (list: ArchivedQuotation[]) =>
+      list.map((q) => (q.id === cleanId || q.id === archived.id ? { ...q, hdnCompleted: completed } : q));
+    const nextPrimary = updateOffline(archivedQuotesRef.current);
+    archivedQuotesRef.current = nextPrimary;
+    setArchivedQuotes(nextPrimary);
+    saveArchivedQuotesToStorage(nextPrimary, MAX_LOCAL_ARCHIVED_QUOTES);
+    const nextLookup = updateOffline(historyLookupQuotesRef.current);
+    historyLookupQuotesRef.current = nextLookup;
+    setHistoryLookupQuotes(nextLookup);
+  }
+
   function handleStartEmptyBbgnForCustomer(customer: SavedCustomer) {
     const stashed = queueCurrentBbgnIfMeaningful(bbgnDraft);
     const { contact, phone } = parseCustomerContactAndPhone(customer.phone);
@@ -6597,6 +6863,11 @@ export default function App() {
               activeHdnEditContextRef.current?.id === primaryCleanRowId
                 ? activeHdnEditContextRef.current.updatedAt
                 : undefined;
+            const replaceHdnKey =
+              activeHdnEditContextRef.current?.id === primaryCleanRowId
+                ? activeHdnEditContextRef.current.hdnKey
+                : undefined;
+            const matchedQuoteTotal = matchedPrimaryArchived?.totalAmount ?? 0;
             const quoteRes = await upsertHdnToQuoteStoreSheet({
               spreadsheetUrlOrId: primaryRowSheetUrl,
               accessToken,
@@ -6608,6 +6879,8 @@ export default function App() {
               updatedAt: nowIso,
               ...(expectedHdnUpdatedAt ? { expectedUpdatedAt: expectedHdnUpdatedAt } : {}),
               ...(saveOptions?.allowOverwriteNewer ? { allowOverwriteNewer: true } : {}),
+              ...(replaceHdnKey ? { replaceHdnKey } : {}),
+              ...(matchedQuoteTotal > 0 ? { quoteTotalAmount: matchedQuoteTotal } : {}),
               storeSheetTitle: primaryStoreTab,
             });
             if (quoteRes.updated) {
@@ -6630,6 +6903,10 @@ export default function App() {
                 hdnDate: quoteRes.hdnDraft.invoiceDate || '',
                 hdnUpdatedAt: nowIso,
                 hdnDraft: quoteRes.hdnDraft,
+                hdnDrafts: quoteRes.hdnDrafts,
+                hdnCount: quoteRes.hdnCount,
+                hdnTotalAmount: quoteRes.hdnTotalAmount,
+                hdnCompleted: quoteRes.hdnCompleted,
                 rowNumber: quoteRes.rowNumber,
               }));
               notifyRemoteSync('orders');
@@ -6656,11 +6933,13 @@ export default function App() {
                       );
                       if (fresh.hdnDraft) {
                         setHdnDraft(fresh.hdnDraft);
+                        const freshKey = getHdnIdentityKey(fresh.hdnDraft);
                         activeHdnEditContextRef.current = {
                           id: primaryCleanRowId,
                           ...(fresh.updatedAt ? { updatedAt: fresh.updatedAt } : {}),
                           sourceSheetUrl: primaryRowSheetUrl,
                           ...(isLookupLink ? { isSecondary: true } : {}),
+                          ...(freshKey ? { hdnKey: freshKey } : {}),
                         };
                         setHdnStatus({
                           kind: 'info',
@@ -6884,10 +7163,12 @@ export default function App() {
         setHdnDraft(draftToSave);
         const savedCtxId = syncedPrimaryRow ? primaryCleanRowId : syncedStandaloneRow ? record.id : '';
         if (savedCtxId) {
+          const savedHdnKey = getHdnIdentityKey(draftToSave);
           activeHdnEditContextRef.current = {
             id: savedCtxId,
             updatedAt: nowIso,
             sourceSheetUrl: syncedPrimaryRow ? primaryRowSheetUrl : activeHdnSheetUrl,
+            ...(savedHdnKey ? { hdnKey: savedHdnKey } : {}),
           };
         }
       }
@@ -6975,12 +7256,14 @@ export default function App() {
     } else {
       const ctxId = (record.primaryRowId || record.sourceArchivedId || record.id || '').replace(/^lookup-/, '');
       const isSecCtx = Boolean(record.sourceArchivedId?.startsWith('lookup-'));
+      const reopenKey = getHdnIdentityKey(src);
       if (ctxId) {
         activeHdnEditContextRef.current = {
           id: ctxId,
           ...(record.updatedAt ? { updatedAt: record.updatedAt } : {}),
           ...(record.sourceSheetUrl ? { sourceSheetUrl: record.sourceSheetUrl } : {}),
           ...(isSecCtx ? { isSecondary: true } : {}),
+          ...(reopenKey ? { hdnKey: reopenKey } : {}),
         };
       }
     }
@@ -7194,24 +7477,71 @@ export default function App() {
     if (activeHdnEditContextRef.current?.id === id || activeHdnEditContextRef.current?.id === cleanTargetId) {
       activeHdnEditContextRef.current = null;
     }
+    const targetHdnKey = target
+      ? getHdnIdentityKey({
+          serial: target.draft?.serial ?? target.serial,
+          invoiceNumber: target.draft?.invoiceNumber ?? target.invoiceNumber,
+          invoiceDate: target.draft?.invoiceDate ?? target.invoiceDate,
+        })
+      : '';
+    const isTrulyStandalone = Boolean(target ? target.isStandalone : cleanTargetId.startsWith('hdn|'));
+
     setSavedHdns((prev) => {
       const next = prev.filter((r) => {
         const cleanRId = r.id.startsWith('lookup-') ? r.id.slice('lookup-'.length) : r.id;
-        const cleanRSrc = (r.sourceArchivedId || '').replace(/^lookup-/, '');
-        const cleanRPrimary = (r.primaryRowId || '').replace(/^lookup-/, '');
         if (r.id === id || cleanRId === cleanTargetId) return false;
-        if (cleanRSrc && cleanRSrc === cleanTargetId) return false;
-        if (cleanRPrimary && cleanRPrimary === cleanTargetId) return false;
+        const rKey = getHdnIdentityKey({
+          serial: r.draft?.serial ?? r.serial,
+          invoiceNumber: r.draft?.invoiceNumber ?? r.invoiceNumber,
+          invoiceDate: r.draft?.invoiceDate ?? r.invoiceDate,
+        });
+        if (targetHdnKey && rKey && rKey === targetHdnKey) return false;
+        if (isTrulyStandalone) {
+          const cleanRSrc = (r.sourceArchivedId || '').replace(/^lookup-/, '');
+          const cleanRPrimary = (r.primaryRowId || '').replace(/^lookup-/, '');
+          if (cleanRSrc && cleanRSrc === cleanTargetId) return false;
+          if (cleanRPrimary && cleanRPrimary === cleanTargetId) return false;
+        }
         return true;
       });
       saveArchivedHdnsToStorage(next, MAX_LOCAL_ARCHIVED_HDNS);
       return next;
     });
 
-    const clearLocalQuoteHdn = (targetId: string) => {
+    const removeHdnFromLocalQuote = (targetId: string, removedKey: string) => {
       const cleanId = targetId.startsWith('lookup-') ? targetId.slice('lookup-'.length) : targetId;
-      const stripHdn = (q: ArchivedQuotation): ArchivedQuotation => {
+      const patch = (q: ArchivedQuotation): ArchivedQuotation => {
         if (q.id !== targetId && q.id !== cleanId && q.id !== `lookup-${cleanId}`) return q;
+        const existingDrafts =
+          q.hdnDrafts && q.hdnDrafts.length > 0
+            ? q.hdnDrafts
+            : q.hdnDraft
+              ? [q.hdnDraft]
+              : [];
+        const remaining =
+          removedKey && existingDrafts.length > 1
+            ? existingDrafts.filter((h) => getHdnIdentityKey(h) !== removedKey)
+            : [];
+        if (remaining.length > 0) {
+          const latest = remaining[remaining.length - 1]!;
+          const nextTotal = remaining.reduce((sum, h) => sum + computeHdnDraftGrandTotal(h), 0);
+          const nextCompleted =
+            q.totalAmount > 0
+              ? isHdnAmountFullyMatched(q.totalAmount, nextTotal)
+              : q.hdnCompleted ?? false;
+          return {
+            ...q,
+            hasHdn: true,
+            hdnSerial: latest.serial || '1C26TYY',
+            hdnNumber: latest.invoiceNumber || '',
+            hdnDate: latest.invoiceDate || '',
+            hdnDraft: latest,
+            hdnDrafts: remaining,
+            hdnCount: remaining.length,
+            hdnTotalAmount: nextTotal,
+            hdnCompleted: nextCompleted,
+          };
+        }
         const {
           hasHdn: _h,
           hdnSerial: _s,
@@ -7221,11 +7551,15 @@ export default function App() {
           hdnPrimaryRowId: _p,
           hdnPointer: _pt,
           hdnDraft: _hd,
+          hdnDrafts: _hds,
+          hdnCount: _hc,
+          hdnTotalAmount: _ht,
+          hdnCompleted: _hcomp,
           ...rest
         } = q;
         return rest;
       };
-      const nextPrimary = archivedQuotesRef.current.map(stripHdn);
+      const nextPrimary = archivedQuotesRef.current.map(patch);
       archivedQuotesRef.current = nextPrimary;
       setArchivedQuotes(nextPrimary);
       saveArchivedQuotesToStorage(
@@ -7234,15 +7568,13 @@ export default function App() {
           ? MAX_CACHED_ARCHIVED_QUOTES_WITH_SHEET
           : MAX_LOCAL_ARCHIVED_QUOTES
       );
-      const nextLookup = historyLookupQuotesRef.current.map(stripHdn);
+      const nextLookup = historyLookupQuotesRef.current.map(patch);
       historyLookupQuotesRef.current = nextLookup;
       setHistoryLookupQuotes(nextLookup);
     };
 
     const remoteErrors: string[] = [];
     let hadRemoteSuccess = false;
-
-    const isTrulyStandalone = Boolean(target ? target.isStandalone : cleanTargetId.startsWith('hdn|'));
     if (isTrulyStandalone) {
       const isLookupStandalone =
         (id.startsWith('lookup-') ||
@@ -7369,7 +7701,7 @@ export default function App() {
         }
       }
       for (const link of links) {
-        clearLocalQuoteHdn(link.id);
+        removeHdnFromLocalQuote(link.id, targetHdnKey);
         const cleanLinkId = link.id.startsWith('lookup-')
           ? link.id.slice('lookup-'.length)
           : link.id;
@@ -7383,6 +7715,9 @@ export default function App() {
           link.sheetUrl ||
           (isLookupLink ? historyLookupSheetUrl.trim() : historyStoreSheetUrl.trim()) ||
           activeHdnSheetUrl;
+        const matchedArchForTotal = isLookupLink
+          ? historyLookupQuotesRef.current.find((q) => q.id === cleanLinkId)
+          : archivedQuotesRef.current.find((q) => q.id === cleanLinkId);
         if (accessToken && url) {
           try {
             const cRes = await clearHdnFromQuoteStoreSheet({
@@ -7390,11 +7725,48 @@ export default function App() {
               accessToken,
               targetQuoteId: cleanLinkId,
               ...(link.rowNumber !== undefined ? { targetRowNumber: link.rowNumber } : {}),
+              ...(targetHdnKey ? { targetHdnKey } : {}),
+              ...(matchedArchForTotal && matchedArchForTotal.totalAmount > 0
+                ? { quoteTotalAmount: matchedArchForTotal.totalAmount }
+                : {}),
               storeSheetTitle: isLookupLink
                 ? historyLookupTab.trim() || historyStoreTab
                 : historyStoreTab,
             });
-            if (cRes.updated) hadRemoteSuccess = true;
+            if (cRes.updated) {
+              hadRemoteSuccess = true;
+              const syncRemaining = (q: ArchivedQuotation): ArchivedQuotation => {
+                if (q.id !== cleanLinkId && q.id !== link.id) return q;
+                if (cRes.remainingHdns.length > 0) {
+                  const latest = cRes.remainingHdns[cRes.remainingHdns.length - 1]!;
+                  return {
+                    ...q,
+                    hasHdn: true,
+                    hdnSerial: latest.serial || '1C26TYY',
+                    hdnNumber: latest.invoiceNumber || '',
+                    hdnDate: latest.invoiceDate || '',
+                    hdnDraft: latest,
+                    hdnDrafts: cRes.remainingHdns,
+                    hdnCount: cRes.remainingHdns.length,
+                    hdnTotalAmount: cRes.hdnTotalAmount,
+                    ...(cRes.hdnCompleted !== null ? { hdnCompleted: cRes.hdnCompleted } : {}),
+                  };
+                }
+                return q;
+              };
+              const nextPrimary = archivedQuotesRef.current.map(syncRemaining);
+              archivedQuotesRef.current = nextPrimary;
+              setArchivedQuotes(nextPrimary);
+              saveArchivedQuotesToStorage(
+                nextPrimary,
+                historyStoreSheetUrl.trim()
+                  ? MAX_CACHED_ARCHIVED_QUOTES_WITH_SHEET
+                  : MAX_LOCAL_ARCHIVED_QUOTES
+              );
+              const nextLookup = historyLookupQuotesRef.current.map(syncRemaining);
+              historyLookupQuotesRef.current = nextLookup;
+              setHistoryLookupQuotes(nextLookup);
+            }
           } catch (err) {
             if (err instanceof SheetsAuthError) {
               clearCachedAccessToken();
@@ -7470,6 +7842,7 @@ export default function App() {
       referenceItems,
     };
     const todayIso = formatIsoToday();
+    activeHdnEditContextRef.current = null;
     setHdnDraft({
       serial: hdnDefaults.serial || '1C26TYY',
       invoiceNumber: '',
@@ -7602,6 +7975,7 @@ export default function App() {
 
     const stashed = queueCurrentHdnIfMeaningful(hdnDraft);
     const todayIso = formatIsoToday();
+    activeHdnEditContextRef.current = null;
     setHdnDraft({
       serial: hdnDefaults.serial || '1C26TYY',
       invoiceNumber: '',
@@ -7832,6 +8206,7 @@ export default function App() {
       referenceItems,
     };
     const todayIso = formatIsoToday();
+    activeHdnEditContextRef.current = null;
     setHdnDraft({
       serial: hdnDefaults.serial || '1C26TYY',
       invoiceNumber: '',
@@ -9849,6 +10224,7 @@ export default function App() {
             }}
             onCreateHdnFromBbgn={handleCreateHdnFromBbgn}
             onDeleteSavedHdn={handleDeleteSavedHdn}
+            onToggleQuoteHdnCompleted={handleToggleQuoteHdnCompleted}
             onOpenSyncSettings={() => {
               setActiveTab('settings');
               setAutoExpandUnifiedTrigger((n) => n + 1);
@@ -9904,6 +10280,7 @@ export default function App() {
             }}
             onOpenSavedHdn={handleOpenSavedHdn}
             onDeleteSavedHdn={handleDeleteSavedHdn}
+            onToggleQuoteHdnCompleted={handleToggleQuoteHdnCompleted}
             isSavingHdn={isSavingHdn}
             archivedQuotes={mergedArchivedQuotesOnly}
             quotationHistory={mergedQuotationHistory}
@@ -10132,6 +10509,7 @@ export default function App() {
             savedHdns={mergedSavedHdns}
             onOpenLinkedHdn={handleOpenLinkedHdn}
             onDeleteSavedHdn={handleDeleteSavedHdn}
+            onToggleQuoteHdnCompleted={handleToggleQuoteHdnCompleted}
             onDeleteArchivedQuote={handleDeleteArchivedQuote}
           />
         )}
@@ -10139,11 +10517,13 @@ export default function App() {
 
       {isPdfPageModalOpen &&
         (() => {
+          const isSinglePage = pdfModalTotalPages <= 1;
           const customParse =
-            pdfPageMode === 'custom'
+            !isSinglePage && pdfPageMode === 'custom'
               ? parsePageRangeInput(pdfPageRangeInput, pdfModalTotalPages)
               : null;
-          const canExport = pdfPageMode === 'all' || (customParse !== null && !customParse.error);
+          const canExport =
+            isSinglePage || pdfPageMode === 'all' || (customParse !== null && !customParse.error);
 
           return (
             <div
@@ -10151,110 +10531,207 @@ export default function App() {
               aria-modal="true"
               aria-labelledby="pdf-page-select-title"
               className="no-print fixed inset-0 z-50 flex items-center justify-center bg-[#16232E]/45 p-4"
-              onClick={() => setIsPdfPageModalOpen(false)}
+              onClick={() => {
+                if (!pdfModalFolderBusy) setIsPdfPageModalOpen(false);
+              }}
               onKeyDown={(e) => {
-                if (e.key === 'Escape') setIsPdfPageModalOpen(false);
+                if (e.key === 'Escape' && !pdfModalFolderBusy) setIsPdfPageModalOpen(false);
               }}
             >
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  if (pdfPageMode === 'all') {
-                    void handleExportQuotationPdf();
-                  } else if (customParse && !customParse.error) {
-                    void handleExportQuotationPdf(customParse.pages);
-                  }
+                  if (!canExport || pdfModalFolderBusy) return;
+                  void (async () => {
+                    const rawInput = pdfModalCustomerFolder.trim();
+                    let cleanedFolder = '';
+                    if (rawInput) {
+                      if (isAbsoluteOsPath(rawInput)) {
+                        setPdfModalFolderError(
+                          'Vui lòng chỉ nhập tên thư mục con nằm trong thư mục lưu trữ gốc (không dán đường dẫn ổ đĩa đầy đủ).'
+                        );
+                        return;
+                      }
+                      cleanedFolder = splitRelativeFolderSegments(rawInput).join('\\');
+                      if (!cleanedFolder) {
+                        setPdfModalFolderError('Tên thư mục không hợp lệ.');
+                        return;
+                      }
+                    }
+                    const originalNorm = pdfModalCustomerInfo.isAbsolutePath
+                      ? ''
+                      : splitRelativeFolderSegments(pdfModalCustomerInfo.rawFolder).join('\\');
+                    if (
+                      cleanedFolder &&
+                      cleanedFolder !== originalNorm &&
+                      pdfModalCustomerInfo.customer
+                    ) {
+                      setPdfModalFolderBusy(true);
+                      setPdfModalFolderError(null);
+                      const persistRes = await persistCustomerFolderForCustomer(
+                        pdfModalCustomerInfo.customer,
+                        cleanedFolder
+                      );
+                      setPdfModalFolderBusy(false);
+                      if (!persistRes.ok) {
+                        setPdfModalFolderError(persistRes.error);
+                        return;
+                      }
+                    }
+                    const pagesArg =
+                      !isSinglePage && pdfPageMode === 'custom' && customParse && !customParse.error
+                        ? customParse.pages
+                        : undefined;
+                    await handleExportQuotationPdf(pagesArg, cleanedFolder || undefined);
+                  })();
                 }}
                 onClick={(e) => e.stopPropagation()}
                 className="w-full max-w-md rounded-xl border border-[#DCE6EA] bg-white p-5 shadow-xl"
               >
                 <h2 id="pdf-page-select-title" className="text-base font-semibold text-[#16232E]">
-                  Chọn trang xuất PDF
+                  {isSinglePage ? 'Xuất file PDF' : 'Chọn trang xuất PDF'}
                 </h2>
                 <p className="mt-1 text-xs text-[#556877]">
                   Hiện có{' '}
                   <span className="font-mono font-semibold text-[#16232E] tabular-nums">
                     {pdfModalTotalPages}
                   </span>{' '}
-                  trang theo các thanh ngắt trang trên bản xem trước.
+                  {isSinglePage
+                    ? 'trang sẵn sàng để xuất.'
+                    : 'trang theo các thanh ngắt trang trên bản xem trước.'}
                 </p>
 
-                <div className="mt-4 space-y-3 rounded-lg border border-[#DCE6EA] bg-[#F6FAFB] p-3.5">
-                  <div className="space-y-2">
+                {!isSinglePage && (
+                  <div className="mt-4 space-y-3 rounded-lg border border-[#DCE6EA] bg-[#F6FAFB] p-3.5">
+                    <div className="space-y-2">
+                      <label className="flex cursor-pointer items-center gap-2.5 text-sm text-[#16232E]">
+                        <input
+                          type="radio"
+                          name="pdf-page-mode"
+                          checked={pdfPageMode === 'custom'}
+                          onChange={() => setPdfPageMode('custom')}
+                          className="h-4 w-4 accent-[#0F8C7D]"
+                        />
+                        <span className="font-medium">Tùy chọn trang</span>
+                      </label>
+                      <div className="pl-6">
+                        <input
+                          type="text"
+                          aria-label="Nhập số trang cần xuất"
+                          disabled={pdfPageMode !== 'custom'}
+                          autoFocus={pdfPageMode === 'custom'}
+                          placeholder={`VD: 1, ${pdfModalTotalPages} hoặc 1-${Math.min(2, pdfModalTotalPages)}`}
+                          value={pdfPageRangeInput}
+                          onChange={(e) => {
+                            if (pdfPageMode !== 'custom') setPdfPageMode('custom');
+                            setPdfPageRangeInput(e.target.value);
+                          }}
+                          className={`h-9 w-full rounded-md border px-3 font-mono text-sm text-[#16232E] placeholder:font-sans placeholder:text-[#8496A4] focus:outline-none disabled:bg-[#EFF5F7] disabled:text-[#8496A4] ${
+                            pdfPageMode === 'custom' && customParse?.error
+                              ? 'border-[#C93B2B] bg-[#FDF2F0]'
+                              : 'border-[#DCE6EA] bg-white focus:border-[#0F8C7D]'
+                          }`}
+                        />
+                        {pdfPageMode === 'custom' && customParse?.error ? (
+                          <p className="mt-1 text-[11px] text-[#C93B2B]">{customParse.error}</p>
+                        ) : pdfPageMode === 'custom' &&
+                          customParse &&
+                          customParse.pages.length > 0 ? (
+                          <p className="mt-1 text-[11px] text-[#0F8C7D]">
+                            Sẽ xuất: Trang {customParse.pages.join(', ')} ({customParse.pages.length}{' '}
+                            trang)
+                          </p>
+                        ) : (
+                          <p className="mt-1 text-[11px] text-[#556877]">
+                            Nhập số trang cách nhau bằng dấu phẩy hoặc khoảng (VD: 1, 3 hoặc 1-2).
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
                     <label className="flex cursor-pointer items-center gap-2.5 text-sm text-[#16232E]">
                       <input
                         type="radio"
                         name="pdf-page-mode"
-                        checked={pdfPageMode === 'custom'}
-                        onChange={() => setPdfPageMode('custom')}
+                        checked={pdfPageMode === 'all'}
+                        onChange={() => setPdfPageMode('all')}
                         className="h-4 w-4 accent-[#0F8C7D]"
                       />
-                      <span className="font-medium">Tùy chọn trang</span>
-                    </label>
-                    <div className="pl-6">
-                      <input
-                        type="text"
-                        aria-label="Nhập số trang cần xuất"
-                        disabled={pdfPageMode !== 'custom'}
-                        autoFocus={pdfPageMode === 'custom'}
-                        placeholder={`VD: 1, ${pdfModalTotalPages} hoặc 1-${Math.min(2, pdfModalTotalPages)}`}
-                        value={pdfPageRangeInput}
-                        onChange={(e) => {
-                          if (pdfPageMode !== 'custom') setPdfPageMode('custom');
-                          setPdfPageRangeInput(e.target.value);
-                        }}
-                        className={`h-9 w-full rounded-md border px-3 font-mono text-sm text-[#16232E] placeholder:font-sans placeholder:text-[#8496A4] focus:outline-none disabled:bg-[#EFF5F7] disabled:text-[#8496A4] ${
-                          pdfPageMode === 'custom' && customParse?.error
-                            ? 'border-[#C93B2B] bg-[#FDF2F0]'
-                            : 'border-[#DCE6EA] bg-white focus:border-[#0F8C7D]'
-                        }`}
-                      />
-                      {pdfPageMode === 'custom' && customParse?.error ? (
-                        <p className="mt-1 text-[11px] text-[#C93B2B]">{customParse.error}</p>
-                      ) : pdfPageMode === 'custom' && customParse && customParse.pages.length > 0 ? (
-                        <p className="mt-1 text-[11px] text-[#0F8C7D]">
-                          Sẽ xuất: Trang {customParse.pages.join(', ')} ({customParse.pages.length}{' '}
-                          trang)
-                        </p>
-                      ) : (
-                        <p className="mt-1 text-[11px] text-[#556877]">
-                          Nhập số trang cách nhau bằng dấu phẩy hoặc khoảng (VD: 1, 3 hoặc 1-2).
-                        </p>
-                      )}
-                    </div>
-                  </div>
-
-                  <label className="flex cursor-pointer items-center gap-2.5 text-sm text-[#16232E]">
-                    <input
-                      type="radio"
-                      name="pdf-page-mode"
-                      checked={pdfPageMode === 'all'}
-                      onChange={() => setPdfPageMode('all')}
-                      className="h-4 w-4 accent-[#0F8C7D]"
-                    />
-                    <span className="font-medium">
-                      Tất cả các trang{' '}
-                      <span className="font-mono text-xs text-[#556877] tabular-nums">
-                        (1–{pdfModalTotalPages})
+                      <span className="font-medium">
+                        Tất cả các trang{' '}
+                        <span className="font-mono text-xs text-[#556877] tabular-nums">
+                          (1–{pdfModalTotalPages})
+                        </span>
                       </span>
-                    </span>
+                    </label>
+                  </div>
+                )}
+
+                <div className="mt-4 space-y-2 rounded-lg border border-[#DCE6EA] bg-[#F6FAFB] p-3.5">
+                  <label
+                    htmlFor="pdf-modal-customer-folder"
+                    className="block text-xs font-semibold text-[#16232E]"
+                  >
+                    Thư mục Khách hàng
                   </label>
+                  {pdfModalCustomerInfo.companyName && (
+                    <p className="truncate text-[11px] text-[#556877]">
+                      {pdfModalCustomerInfo.companyName}
+                      {pdfModalCustomerInfo.taxCode ? ` · MST ${pdfModalCustomerInfo.taxCode}` : ''}
+                    </p>
+                  )}
+                  <input
+                    id="pdf-modal-customer-folder"
+                    type="text"
+                    autoFocus={isSinglePage}
+                    value={pdfModalCustomerFolder}
+                    onChange={(e) => {
+                      setPdfModalCustomerFolder(e.target.value);
+                      if (pdfModalFolderError) setPdfModalFolderError(null);
+                    }}
+                    disabled={pdfModalFolderBusy}
+                    className={`h-9 w-full rounded-md border px-3 text-sm text-[#16232E] focus:outline-none disabled:bg-[#EFF5F7] ${
+                      pdfModalFolderError
+                        ? 'border-[#C93B2B] bg-[#FDF2F0]'
+                        : 'border-[#DCE6EA] bg-white focus:border-[#0F8C7D]'
+                    }`}
+                  />
+                  {exportRootHandle?.name ? (
+                    <p className="truncate text-[11px] text-[#556877]">
+                      Nơi lưu:{' '}
+                      <span className="font-mono font-medium text-[#16232E]">
+                        {exportRootHandle.name}
+                        {pdfModalCustomerFolder.trim() && !isAbsoluteOsPath(pdfModalCustomerFolder)
+                          ? `\\${splitRelativeFolderSegments(pdfModalCustomerFolder).join('\\')}`
+                          : ''}
+                      </span>
+                    </p>
+                  ) : (
+                    <p className="text-[11px] text-[#556877]">
+                      Chưa chọn Đường dẫn lưu trữ gốc ở Cài đặt (file sẽ tải xuống thư mục mặc định
+                      của trình duyệt).
+                    </p>
+                  )}
+                  {pdfModalFolderError && (
+                    <p className="text-[11px] font-medium text-[#C93B2B]">{pdfModalFolderError}</p>
+                  )}
                 </div>
 
                 <div className="mt-5 flex justify-end gap-2">
                   <button
                     type="button"
+                    disabled={pdfModalFolderBusy}
                     onClick={() => setIsPdfPageModalOpen(false)}
-                    className="h-9 rounded-lg border border-[#DCE6EA] bg-white px-4 text-sm font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7]"
+                    className="h-9 rounded-lg border border-[#DCE6EA] bg-white px-4 text-sm font-medium text-[#16232E] transition-colors hover:bg-[#EFF5F7] disabled:opacity-55"
                   >
                     Hủy
                   </button>
                   <button
                     type="submit"
-                    disabled={!canExport || isExportingPdf}
+                    disabled={!canExport || isExportingPdf || pdfModalFolderBusy}
                     className="h-9 rounded-lg bg-[#0F8C7D] px-4 text-sm font-semibold text-white transition-colors hover:bg-[#0C7568] disabled:opacity-55"
                   >
-                    Xuất PDF
+                    {pdfModalFolderBusy ? 'Đang lưu...' : 'Xuất PDF'}
                   </button>
                 </div>
               </form>
