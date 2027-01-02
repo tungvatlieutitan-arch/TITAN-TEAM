@@ -33,6 +33,7 @@ import {
   addCustomMaterialGrade,
   addCustomMaterialShape,
   addCustomMaterialUnit,
+  applyDimensionChangeWithPipeCalc,
   buildAutoProductName,
   deleteMaterialGrade,
   deleteMaterialShape,
@@ -484,10 +485,12 @@ export function QuotationTab({
       ...prev,
       items: prev.items.map((it) => {
         if (it.id !== itemId) return it;
-        const nextDims = {
-          ...(it.materialDims ?? {}),
-          [dimKey]: value,
-        };
+        const nextDims = applyDimensionChangeWithPipeCalc(
+          it.materialShape,
+          it.materialDims,
+          dimKey,
+          value
+        );
         const nextName = !it.nameManual
           ? buildAutoProductName({
               shape: it.materialShape,

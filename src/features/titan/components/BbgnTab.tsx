@@ -47,6 +47,7 @@ import {
   addCustomMaterialGrade,
   addCustomMaterialShape,
   addCustomMaterialUnit,
+  applyDimensionChangeWithPipeCalc,
   buildAutoProductName,
   buildAutoProductNameParts,
   computePieceWeightKg,
@@ -814,10 +815,12 @@ export function BbgnTab({
       ...prev,
       items: prev.items.map((it) => {
         if (it.id !== itemId) return it;
-        const nextDims = {
-          ...(it.materialDims ?? {}),
-          [dimKey]: value,
-        };
+        const nextDims = applyDimensionChangeWithPipeCalc(
+          it.materialShape,
+          it.materialDims,
+          dimKey,
+          value
+        );
         const auto = computeAutoBbgnFields(it.materialShape, it.materialGrade, nextDims);
         return {
           ...it,

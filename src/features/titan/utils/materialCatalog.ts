@@ -1012,6 +1012,7 @@ const SHEET_FIELDS: DimensionField[] = [
 
 const PIPE_FIELDS: DimensionField[] = [
   { key: 'OD', label: 'OD', title: 'Đường kính ngoài' },
+  { key: 'ID', label: 'ID', title: 'Đường kính trong' },
   { key: 'T', label: 'T', title: 'Độ dày thành ống' },
   { key: 'L', label: 'L', title: 'Chiều dài' },
 ];
@@ -1162,11 +1163,22 @@ export function areDimensionsMatching(
   if (curNorm.size === 0 || recNorm.size === 0) return false;
 
   // Compare every expected field for this shape (case-insensitive on key)
+  const isPipe = normalizeShapeKey(shape) === 'ong';
+  const pipeHasMatchingOdAndT =
+    isPipe &&
+    Boolean(curNorm.get('od')) &&
+    Boolean(curNorm.get('t')) &&
+    curNorm.get('od') === recNorm.get('od') &&
+    curNorm.get('t') === recNorm.get('t');
   let comparedAny = false;
   for (const field of fields) {
     const k = field.key.toLowerCase();
     const cv = curNorm.get(k) ?? '';
     const rv = recNorm.get(k) ?? '';
+    // Keep matching legacy pipe rows (no ID column) when OD and T already match
+    if (k === 'id' && pipeHasMatchingOdAndT && (!cv || !rv)) {
+      continue;
+    }
     if (cv || rv) {
       if (cv !== rv) return false;
       comparedAny = true;
@@ -1306,9 +1318,15 @@ export function buildAutoProductNameParts(params: {
       Boolean(tfRaw) &&
       normalizeDimValue(twRaw) === normalizeDimValue(tfRaw);
 
+    const isPipe = normShape === 'ong';
+    const hasPipeThickness = isPipe && Boolean((dims['T'] ?? '').trim());
+
     const sizeSegments: string[] = [];
     for (const field of fields) {
       if (skipTfBecauseEqual && field.key === 'Tf') {
+        continue;
+      }
+      if (hasPipeThickness && field.key === 'ID') {
         continue;
       }
       const val = (dims[field.key] ?? '').trim();
@@ -1431,6 +1449,59 @@ function parseDimNumber(raw?: string | number): number | null {
   return Number.isFinite(num) && num > 0 ? num : null;
 }
 
+function formatPipeDimValue(value: number): string {
+  const rounded = Math.round(value * 1000) / 1000;
+  return String(rounded);
+}
+
+/**
+ * Updates a dimension field and, for pipe (`Ống`), keeps `ID` and `T` synchronized:
+ * - Editing `ID` calculates `T = (OD - ID) / 2` (when `OD > ID`)
+ * - Editing `T` calculates `ID = OD - 2 * T` (when `OD > 2 * T`)
+ * - Editing `OD` recalculates `ID` (if `T` is set) or `T` (if `ID` is set)
+ */
+export function applyDimensionChangeWithPipeCalc(
+  shape: string | undefined,
+  prevDims: Record<string, string> | undefined,
+  dimKey: string,
+  value: string
+): Record<string, string> {
+  const nextDims: Record<string, string> = {
+    ...(prevDims ?? {}),
+    [dimKey]: value,
+  };
+  if (normalizeShapeKey(shape) !== 'ong') {
+    return nextDims;
+  }
+
+  const od = parseDimNumber(nextDims['OD']);
+  if (od === null) return nextDims;
+
+  if (dimKey === 'ID') {
+    const id = parseDimNumber(value);
+    if (id !== null && od > id) {
+      nextDims['T'] = formatPipeDimValue((od - id) / 2);
+    }
+  } else if (dimKey === 'T') {
+    const t = parseDimNumber(value);
+    if (t !== null && od > 2 * t) {
+      nextDims['ID'] = formatPipeDimValue(od - 2 * t);
+    }
+  } else if (dimKey === 'OD') {
+    const t = parseDimNumber(nextDims['T']);
+    if (t !== null && od > 2 * t) {
+      nextDims['ID'] = formatPipeDimValue(od - 2 * t);
+    } else {
+      const id = parseDimNumber(nextDims['ID']);
+      if (id !== null && od > id) {
+        nextDims['T'] = formatPipeDimValue((od - id) / 2);
+      }
+    }
+  }
+
+  return nextDims;
+}
+
 export function computePieceWeightKg(
   shape?: string,
   dims?: Record<string, string>,
@@ -1459,7 +1530,9 @@ export function computePieceWeightKg(
     }
     case 'ong': {
       const OD = dVal('OD');
-      const T = dVal('T');
+      const rawT = dVal('T');
+      const ID = dVal('ID');
+      const T = rawT ?? (OD && ID && OD > ID ? (OD - ID) / 2 : null);
       const L = dVal('L');
       if (OD && T && L && OD > T) {
         volumeMm3 = Math.PI * (OD - T) * T * L;
