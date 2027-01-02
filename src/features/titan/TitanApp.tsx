@@ -1008,6 +1008,12 @@ export default function App() {
     () => loadActiveHdnDraft() ?? createEmptyHdnDraft(loadHdnDefaults())
   );
 
+  const historyStoreSyncedRef = useRef<boolean>(false);
+  const historyLookupSyncedRef = useRef<boolean>(false);
+  const hdnStoreSyncedRef = useRef<boolean>(false);
+  const legacyHdnIdsRef = useRef<Set<string>>(new Set());
+  const [hasSyncedHistoryStore, setHasSyncedHistoryStore] = useState<boolean>(false);
+
   // Hydrate all 6 bulky history/queue collections from IndexedDB on mount (and migrate any legacy localStorage copies once)
   useEffect(() => {
     let cancelled = false;
@@ -1015,15 +1021,19 @@ export default function App() {
       loadIdb: () => Promise<T[] | null>,
       saveIdbOnly: (items: T[]) => boolean,
       setter: React.Dispatch<React.SetStateAction<T[]>>,
-      onHydrated?: (items: T[]) => void
+      options?: {
+        onHydrated?: (items: T[]) => void;
+        shouldSkipHydrate?: () => boolean;
+      }
     ) => {
       void loadIdb()
         .then((cached) => {
-          if (cancelled) return;
+          if (cancelled || options?.shouldSkipHydrate?.()) return;
           if (cached !== null) {
             setter((prev) => {
+              if (options?.shouldSkipHydrate?.()) return prev;
               if (prev.length === 0 && cached.length > 0) {
-                onHydrated?.(cached);
+                options?.onHydrated?.(cached);
                 return cached;
               }
               return prev;
@@ -1045,19 +1055,22 @@ export default function App() {
     migrateOrHydrate(
       loadArchivedQuotesFromIdb,
       (items) => saveArchivedQuotesToStorage(items, MAX_LOCAL_ARCHIVED_QUOTES),
-      setArchivedQuotes
+      setArchivedQuotes,
+      { shouldSkipHydrate: () => historyStoreSyncedRef.current }
     );
     migrateOrHydrate(loadQuotationQueueFromIdb, saveQuotationQueueToStorage, setQuotationQueue);
     migrateOrHydrate(
       loadArchivedBbgnsFromIdb,
       (items) => saveArchivedBbgnsToStorage(items, MAX_LOCAL_ARCHIVED_BBGNS),
-      setSavedBbgns
+      setSavedBbgns,
+      { shouldSkipHydrate: () => historyStoreSyncedRef.current }
     );
     migrateOrHydrate(loadBbgnQueueFromIdb, saveBbgnQueueToStorage, setBbgnQueue);
     migrateOrHydrate(
       loadArchivedHdnsFromIdb,
       (items) => saveArchivedHdnsToStorage(items, MAX_LOCAL_ARCHIVED_HDNS),
-      setSavedHdns
+      setSavedHdns,
+      { shouldSkipHydrate: () => historyStoreSyncedRef.current && hdnStoreSyncedRef.current }
     );
     migrateOrHydrate(loadHdnQueueFromIdb, saveHdnQueueToStorage, setHdnQueue);
 
@@ -1122,23 +1135,45 @@ export default function App() {
       if (!url || !token) return;
       try {
         const remote = await fetchArchivedHdnsFromSheet(url, token);
-        if (remote.length === 0) return;
+        legacyHdnIdsRef.current = new Set(remote.map((r) => r.id));
+        hdnStoreSyncedRef.current = true;
         setSavedHdns((prev) => {
+          const validQuoteIds = new Set<string>();
+          for (const q of [...archivedQuotesRef.current, ...historyLookupQuotesRef.current]) {
+            const clean = q.id.startsWith('lookup-') ? q.id.slice('lookup-'.length) : q.id;
+            validQuoteIds.add(q.id);
+            validQuoteIds.add(clean);
+          }
           const map = new Map<string, ArchivedHdn>();
-          for (const rec of prev) map.set(rec.id, rec);
           for (const rec of remote) {
-            const existing = map.get(rec.id);
-            if (!existing || (rec.updatedAt || '') >= (existing.updatedAt || '')) {
-              map.set(rec.id, rec);
+            map.set(rec.id, rec);
+          }
+          // Preserve only local HĐNs whose backing row still exists on _TitanQuoteStore
+          if (!historyStoreSyncedRef.current) {
+            for (const rec of prev) {
+              if (!map.has(rec.id)) map.set(rec.id, rec);
+            }
+          } else {
+            for (const rec of prev) {
+              if (map.has(rec.id)) continue;
+              const cleanSrc = (rec.sourceArchivedId || '').replace(/^lookup-/, '');
+              const cleanPrimary = (rec.primaryRowId || '').replace(/^lookup-/, '');
+              const stillInQuoteStore =
+                validQuoteIds.has(rec.id) ||
+                (cleanSrc && validQuoteIds.has(cleanSrc)) ||
+                (cleanPrimary && validQuoteIds.has(cleanPrimary));
+              if (stillInQuoteStore) {
+                map.set(rec.id, rec);
+              }
             }
           }
-          const merged = [...map.values()].sort((a, b) => {
+          const next = [...map.values()].sort((a, b) => {
             const cmp = (b.invoiceDate || '').localeCompare(a.invoiceDate || '');
             if (cmp !== 0) return cmp;
             return (b.updatedAt || '').localeCompare(a.updatedAt || '');
           });
-          saveArchivedHdnsToStorage(merged, MAX_LOCAL_ARCHIVED_HDNS);
-          return merged;
+          saveArchivedHdnsToStorage(next, MAX_LOCAL_ARCHIVED_HDNS);
+          return next;
         });
       } catch {
         // Keep local cache silently if _TitanHdnStore is unreachable
@@ -2032,6 +2067,106 @@ export default function App() {
     []
   );
 
+  const pruneLocalRecordsAgainstSheet = useCallback(
+    (
+      primaryQuotes: ArchivedQuotation[],
+      lookupQuotes: ArchivedQuotation[],
+      lookupSheetUrlIfPending?: string
+    ) => {
+      const validIds = new Set<string>();
+      const validBbgnSigs = new Set<string>();
+      const validHdnSigs = new Set<string>();
+      for (const q of [...primaryQuotes, ...lookupQuotes]) {
+        const cleanId = q.id.startsWith('lookup-') ? q.id.slice('lookup-'.length) : q.id;
+        validIds.add(q.id);
+        validIds.add(cleanId);
+        if (q.hasBbgn || q.recordType === 'bbgn') {
+          if (q.bbgnDrafts && q.bbgnDrafts.length > 0) {
+            for (const b of q.bbgnDrafts) {
+              if (b.bbgnBatchId) validIds.add(`${cleanId}::${b.bbgnBatchId}`);
+              const bn = b.bbgnNumber.trim().toLocaleUpperCase('vi');
+              if (bn) validBbgnSigs.add(`${b.bbgnDate}||${bn}`);
+            }
+          } else {
+            const bn = (q.bbgnNumber || q.bbgnDraft?.bbgnNumber || '')
+              .trim()
+              .toLocaleUpperCase('vi');
+            const bd = (q.bbgnDate || q.bbgnDraft?.bbgnDate || q.quoteDate || '').trim();
+            if (bn) validBbgnSigs.add(`${bd}||${bn}`);
+          }
+        }
+        if (q.hasHdn || q.recordType === 'hdn') {
+          const s = (q.hdnSerial || q.hdnDraft?.serial || '1C26TYY').trim().toUpperCase();
+          const n = (q.hdnNumber || q.hdnDraft?.invoiceNumber || (q.recordType === 'hdn' ? q.quoteNumber : ''))
+            .trim()
+            .toUpperCase();
+          const d = (q.hdnDate || q.hdnDraft?.invoiceDate || q.quoteDate || '').trim();
+          if (n) validHdnSigs.add(`${s}|${n}|${d}`);
+        }
+      }
+      const pendingLookupUrl = (lookupSheetUrlIfPending || '').trim();
+      const isFromPendingLookup = (srcUrl?: string) =>
+        Boolean(pendingLookupUrl && srcUrl && srcUrl.trim() === pendingLookupUrl);
+
+      setSavedBbgns((prev) => {
+        const next = prev.filter((rec) => {
+          if (isFromPendingLookup(rec.sourceSheetUrl)) return true;
+          const cleanId = rec.id.startsWith('lookup-') ? rec.id.slice('lookup-'.length) : rec.id;
+          const cleanSrc = (rec.sourceArchivedId || '').replace(/^lookup-/, '');
+          const baseId = cleanId.includes('::') ? cleanId.split('::')[0]! : cleanId;
+          const sig = rec.bbgnNumber
+            ? `${rec.bbgnDate}||${rec.bbgnNumber.trim().toLocaleUpperCase('vi')}`
+            : '';
+          return (
+            validIds.has(rec.id) ||
+            validIds.has(cleanId) ||
+            (cleanSrc && validIds.has(cleanSrc)) ||
+            (baseId && validIds.has(baseId)) ||
+            (sig && validBbgnSigs.has(sig))
+          );
+        });
+        if (next.length !== prev.length) {
+          saveArchivedBbgnsToStorage(next, MAX_LOCAL_ARCHIVED_BBGNS);
+          return next;
+        }
+        return prev;
+      });
+
+      setSavedHdns((prev) => {
+        const next = prev.filter((rec) => {
+          if (legacyHdnIdsRef.current.has(rec.id)) return true;
+          if (isFromPendingLookup(rec.sourceSheetUrl)) return true;
+          const cleanId = rec.id.startsWith('lookup-') ? rec.id.slice('lookup-'.length) : rec.id;
+          const cleanSrc = (rec.sourceArchivedId || '').replace(/^lookup-/, '');
+          const cleanPrimary = (rec.primaryRowId || '').replace(/^lookup-/, '');
+          const sig = rec.invoiceNumber
+            ? `${(rec.serial || '1C26TYY').trim().toUpperCase()}|${rec.invoiceNumber.trim().toUpperCase()}|${(rec.invoiceDate || '').trim()}`
+            : '';
+          // If _TitanHdnStore has not responded yet, keep non-quote-store legacy records until it does
+          const isQuoteStoreRecord =
+            rec.id.startsWith('hdn|') ||
+            rec.id.startsWith('hdn-row|') ||
+            Boolean(cleanSrc) ||
+            Boolean(cleanPrimary);
+          if (!hdnStoreSyncedRef.current && !isQuoteStoreRecord) return true;
+          return (
+            validIds.has(rec.id) ||
+            validIds.has(cleanId) ||
+            (cleanSrc && validIds.has(cleanSrc)) ||
+            (cleanPrimary && validIds.has(cleanPrimary)) ||
+            (sig && validHdnSigs.has(sig))
+          );
+        });
+        if (next.length !== prev.length) {
+          saveArchivedHdnsToStorage(next, MAX_LOCAL_ARCHIVED_HDNS);
+          return next;
+        }
+        return prev;
+      });
+    },
+    []
+  );
+
   const syncHistoryLookupFromSheet = useCallback(
     async (urlOverride?: string, tokenOverride?: string, tabOverride?: string): Promise<boolean> => {
       const targetUrl = urlOverride ?? historyLookupSheetUrl;
@@ -2044,6 +2179,7 @@ export default function App() {
       );
       if (!targetUrl || !targetToken) return false;
       if (isSameFile && (!targetTab || secTabNorm === mainTabNorm)) {
+        historyLookupSyncedRef.current = true;
         historyLookupQuotesRef.current = [];
         setHistoryLookupQuotes([]);
         return true;
@@ -2060,9 +2196,13 @@ export default function App() {
         );
         const merged = mergeIndexWithCachedDrafts(res.quotes, historyLookupQuotesRef.current);
         syncedHistoryLookupKeyRef.current = `${targetToken}::${targetUrl}::${targetTab}`;
+        historyLookupSyncedRef.current = true;
         historyLookupQuotesRef.current = merged;
         setHistoryLookupMeta(res.metadata);
         setHistoryLookupQuotes(merged);
+        if (historyStoreSyncedRef.current) {
+          pruneLocalRecordsAgainstSheet(archivedQuotesRef.current, merged);
+        }
         void hydrateTopRecentAcrossStores(archivedQuotesRef.current, merged, targetToken);
         return true;
       } catch (err) {
@@ -2089,6 +2229,7 @@ export default function App() {
       historyLookupTab,
       historyStoreSheetUrl,
       historyStoreTab,
+      pruneLocalRecordsAgainstSheet,
     ]
   );
 
@@ -2105,10 +2246,15 @@ export default function App() {
         // Lightweight index fetch (columns A–C), then hydrate top 100 newest combined across main + secondary
         const res = await fetchArchivedQuoteIndexFromSheet(targetUrl, targetToken, targetTab);
         const merged = mergeIndexWithCachedDrafts(res.quotes, archivedQuotesRef.current);
+        historyStoreSyncedRef.current = true;
+        setHasSyncedHistoryStore(true);
         archivedQuotesRef.current = merged;
         setHistoryStoreMeta(res.metadata);
         setUnifiedDataSheetMeta(res.metadata);
         setArchivedQuotes(merged);
+        if (merged.length === 0) {
+          saveArchivedQuotesToStorage([], MAX_CACHED_ARCHIVED_QUOTES_WITH_SHEET);
+        }
 
         const hasDistinctSecondary = Boolean(
           historyLookupSheetUrl.trim() &&
@@ -2118,6 +2264,11 @@ export default function App() {
                 historyLookupTab.trim().normalize('NFC').toLocaleLowerCase('vi') ===
                   targetTab.normalize('NFC').toLocaleLowerCase('vi'))
             )
+        );
+        pruneLocalRecordsAgainstSheet(
+          merged,
+          historyLookupQuotesRef.current,
+          hasDistinctSecondary && !historyLookupSyncedRef.current ? historyLookupSheetUrl : undefined
         );
         if (
           merged.length < MAX_FULL_SYNC_RECORDS &&
@@ -2153,6 +2304,7 @@ export default function App() {
       historyStoreSheetUrl,
       historyStoreTab,
       hydrateTopRecentAcrossStores,
+      pruneLocalRecordsAgainstSheet,
       syncHistoryLookupFromSheet,
     ]
   );
@@ -2503,23 +2655,26 @@ export default function App() {
       });
     }
 
-    for (const s of savedBbgns) {
-      const sig = s.bbgnNumber ? `${s.bbgnDate}||${s.bbgnNumber.trim().toLocaleUpperCase('vi')}` : '';
-      const batchKey = s.sourceArchivedId && s.batchId ? `${s.sourceArchivedId}::${s.batchId}` : '';
-      if (
-        seenIds.has(s.id) ||
-        (batchKey && seenIds.has(batchKey)) ||
-        (sig && seenBatchKeys.has(sig))
-      ) {
-        continue;
+    // Once Google Sheet is synced, do not resurrect stale browser-cached BBGNs that no longer exist on Sheet
+    if (!(hasSyncedHistoryStore && historyStoreSheetUrl.trim())) {
+      for (const s of savedBbgns) {
+        const sig = s.bbgnNumber ? `${s.bbgnDate}||${s.bbgnNumber.trim().toLocaleUpperCase('vi')}` : '';
+        const batchKey = s.sourceArchivedId && s.batchId ? `${s.sourceArchivedId}::${s.batchId}` : '';
+        if (
+          seenIds.has(s.id) ||
+          (batchKey && seenIds.has(batchKey)) ||
+          (sig && seenBatchKeys.has(sig))
+        ) {
+          continue;
+        }
+        seenIds.add(s.id);
+        if (sig) seenBatchKeys.add(sig);
+        out.push(s);
       }
-      seenIds.add(s.id);
-      if (sig) seenBatchKeys.add(sig);
-      out.push(s);
     }
 
     return out.sort((a, b) => (b.updatedAt || b.bbgnDate || '').localeCompare(a.updatedAt || a.bbgnDate || ''));
-  }, [mergedArchivedQuotes, savedBbgns]);
+  }, [hasSyncedHistoryStore, historyStoreSheetUrl, mergedArchivedQuotes, savedBbgns]);
 
   const mergedSavedHdns = useMemo<ArchivedHdn[]>(() => {
     const out: ArchivedHdn[] = [];
@@ -2645,8 +2800,10 @@ export default function App() {
       });
     }
 
-    // Merge legacy _TitanHdnStore / localStorage records without duplicating
+    // Merge legacy _TitanHdnStore records (or offline localStorage cache before Sheet sync) without resurrecting deleted rows
+    const sheetSynced = hasSyncedHistoryStore && Boolean(historyStoreSheetUrl.trim());
     for (const rec of savedHdns) {
+      if (sheetSynced && !legacyHdnIdsRef.current.has(rec.id)) continue;
       const sig = makeSig(rec.serial, rec.invoiceNumber, rec.invoiceDate);
       if (seenIds.has(rec.id) || (sig && seenSigs.has(sig))) continue;
       seenIds.add(rec.id);
@@ -2659,7 +2816,7 @@ export default function App() {
       if (cmp !== 0) return cmp;
       return (b.updatedAt || '').localeCompare(a.updatedAt || '');
     });
-  }, [mergedArchivedQuotes, savedHdns]);
+  }, [hasSyncedHistoryStore, historyStoreSheetUrl, mergedArchivedQuotes, savedHdns]);
 
   const bbgnStoreSummaryText = useMemo(() => {
     const parts: string[] = [];
@@ -5344,6 +5501,9 @@ export default function App() {
       }
     }
 
+    if (isCurrentDraft) {
+      setBbgnDraft(clonedDraft);
+    }
     persistLocalBbgn(baseRecord);
     const dateNote = await recordFirstCustomerDate();
     setBbgnStatus({
@@ -5661,19 +5821,37 @@ export default function App() {
     }
     const targetRec =
       mergedSavedBbgns.find((r) => r.id === id) ?? savedBbgns.find((r) => r.id === id);
-    const nextList = savedBbgns.filter((r) => r.id !== id);
-    setSavedBbgns(nextList);
-    saveArchivedBbgnsToStorage(nextList, MAX_LOCAL_ARCHIVED_BBGNS);
-
     const rawId = id.startsWith('lookup-') ? id.slice('lookup-'.length) : id;
-    const isStandaloneRow =
-      Boolean(targetRec?.isStandalone) ||
-      rawId.startsWith('bbgn|') ||
-      Boolean(targetRec?.sourceArchivedId?.startsWith('bbgn|'));
     const sheetTargetId =
       targetRec?.sourceArchivedId && targetRec.sourceArchivedId.startsWith('bbgn|')
         ? targetRec.sourceArchivedId
         : rawId;
+    const targetNumNorm = (targetRec?.bbgnNumber || '').trim().toLocaleUpperCase('vi');
+    const targetDate = (targetRec?.bbgnDate || '').trim();
+    setSavedBbgns((prev) => {
+      const nextList = prev.filter((r) => {
+        const cleanRId = r.id.startsWith('lookup-') ? r.id.slice('lookup-'.length) : r.id;
+        const cleanRSrc = (r.sourceArchivedId || '').replace(/^lookup-/, '');
+        if (r.id === id || cleanRId === rawId || cleanRId === sheetTargetId) return false;
+        if (cleanRSrc && (cleanRSrc === rawId || cleanRSrc === sheetTargetId)) return false;
+        if (targetRec?.batchId && r.batchId && r.batchId === targetRec.batchId) return false;
+        if (
+          targetNumNorm &&
+          r.bbgnNumber.trim().toLocaleUpperCase('vi') === targetNumNorm &&
+          (!targetDate || !r.bbgnDate || r.bbgnDate === targetDate)
+        ) {
+          return false;
+        }
+        return true;
+      });
+      saveArchivedBbgnsToStorage(nextList, MAX_LOCAL_ARCHIVED_BBGNS);
+      return nextList;
+    });
+
+    const isStandaloneRow =
+      Boolean(targetRec?.isStandalone) ||
+      rawId.startsWith('bbgn|') ||
+      Boolean(targetRec?.sourceArchivedId?.startsWith('bbgn|'));
     const isLookupStandalone =
       (id.startsWith('lookup-') ||
         historyLookupQuotesRef.current.some(
@@ -5781,6 +5959,33 @@ export default function App() {
       setArchivedQuotes(nextPrimary);
       saveArchivedQuotesToStorage(nextPrimary, MAX_FULL_SYNC_RECORDS);
     }
+    // Also clean up any linked local BBGN / HĐN caches so deleted rows cannot resurrect
+    setSavedBbgns((prev) => {
+      const next = prev.filter((r) => {
+        const cleanRId = r.id.startsWith('lookup-') ? r.id.slice('lookup-'.length) : r.id;
+        const baseRId = cleanRId.includes('::') ? cleanRId.split('::')[0]! : cleanRId;
+        const cleanSrc = (r.sourceArchivedId || '').replace(/^lookup-/, '');
+        return baseRId !== sheetId && cleanRId !== sheetId && cleanSrc !== sheetId;
+      });
+      if (next.length !== prev.length) {
+        saveArchivedBbgnsToStorage(next, MAX_LOCAL_ARCHIVED_BBGNS);
+        return next;
+      }
+      return prev;
+    });
+    setSavedHdns((prev) => {
+      const next = prev.filter((r) => {
+        const cleanRId = r.id.startsWith('lookup-') ? r.id.slice('lookup-'.length) : r.id;
+        const cleanSrc = (r.sourceArchivedId || '').replace(/^lookup-/, '');
+        const cleanPrimary = (r.primaryRowId || '').replace(/^lookup-/, '');
+        return cleanRId !== sheetId && cleanSrc !== sheetId && cleanPrimary !== sheetId;
+      });
+      if (next.length !== prev.length) {
+        saveArchivedHdnsToStorage(next, MAX_LOCAL_ARCHIVED_HDNS);
+        return next;
+      }
+      return prev;
+    });
 
     if (accessToken && targetUrl) {
       notifyRemoteSync('orders');
@@ -5802,19 +6007,22 @@ export default function App() {
     const target = resolveBbgnStoreTarget(record.sourceArchivedId, record.sourceSheetUrl);
     const batchId = record.batchId;
 
-    const nextLocal = savedBbgns.filter(
-      (r) =>
-        r.id !== record.id &&
-        !(
-          batchId &&
-          r.batchId === batchId &&
-          (r.sourceArchivedId === record.sourceArchivedId ||
-            r.sourceArchivedId === target.cleanId ||
-            r.sourceArchivedId === `lookup-${target.cleanId}`)
-        )
-    );
-    setSavedBbgns(nextLocal);
-    saveArchivedBbgnsToStorage(nextLocal, MAX_LOCAL_ARCHIVED_BBGNS);
+    setSavedBbgns((prev) => {
+      const nextLocal = prev.filter((r) => {
+        const cleanRId = r.id.startsWith('lookup-') ? r.id.slice('lookup-'.length) : r.id;
+        const cleanRecId = record.id.startsWith('lookup-')
+          ? record.id.slice('lookup-'.length)
+          : record.id;
+        const cleanRSrc = (r.sourceArchivedId || '').replace(/^lookup-/, '');
+        if (r.id === record.id || cleanRId === cleanRecId) return false;
+        if (batchId && r.batchId === batchId && (!cleanRSrc || cleanRSrc === target.cleanId)) {
+          return false;
+        }
+        return true;
+      });
+      saveArchivedBbgnsToStorage(nextLocal, MAX_LOCAL_ARCHIVED_BBGNS);
+      return nextLocal;
+    });
 
     if (accessToken && target.targetSheetUrl && target.isQuoteRow && batchId) {
       setIsSavingBbgn(true);
@@ -6203,25 +6411,23 @@ export default function App() {
       ''
     ).trim();
 
-    const matched = mergedSavedHdns.find((rec) => {
-      if (rec.id === targetId) return true;
-      if (
-        normNum &&
-        rec.serial.trim().toUpperCase() === normSerial &&
-        rec.invoiceNumber.trim().toUpperCase() === normNum &&
-        (!targetDate || !rec.invoiceDate || rec.invoiceDate === targetDate)
-      ) {
-        return true;
-      }
-      if (sourceKey && rec.sourceQuoteKey === sourceKey) return true;
-      if (
-        sourceKey &&
-        rec.sourceQuotes?.some((sq) => sq.sourceQuoteKey === sourceKey)
-      ) {
-        return true;
-      }
-      return false;
-    });
+    const matched =
+      mergedSavedHdns.find((rec) => rec.id === targetId) ??
+      (normNum
+        ? mergedSavedHdns.find(
+            (rec) =>
+              rec.serial.trim().toUpperCase() === normSerial &&
+              rec.invoiceNumber.trim().toUpperCase() === normNum &&
+              (!targetDate || !rec.invoiceDate || rec.invoiceDate === targetDate)
+          )
+        : undefined) ??
+      (sourceKey
+        ? mergedSavedHdns.find(
+            (rec) =>
+              rec.sourceQuoteKey === sourceKey ||
+              rec.sourceQuotes?.some((sq) => sq.sourceQuoteKey === sourceKey)
+          )
+        : undefined);
 
     if (!matched) return 'unsaved';
     let savedDraft = matched.draft;
@@ -6989,7 +7195,15 @@ export default function App() {
       activeHdnEditContextRef.current = null;
     }
     setSavedHdns((prev) => {
-      const next = prev.filter((r) => r.id !== id && r.id !== cleanTargetId);
+      const next = prev.filter((r) => {
+        const cleanRId = r.id.startsWith('lookup-') ? r.id.slice('lookup-'.length) : r.id;
+        const cleanRSrc = (r.sourceArchivedId || '').replace(/^lookup-/, '');
+        const cleanRPrimary = (r.primaryRowId || '').replace(/^lookup-/, '');
+        if (r.id === id || cleanRId === cleanTargetId) return false;
+        if (cleanRSrc && cleanRSrc === cleanTargetId) return false;
+        if (cleanRPrimary && cleanRPrimary === cleanTargetId) return false;
+        return true;
+      });
       saveArchivedHdnsToStorage(next, MAX_LOCAL_ARCHIVED_HDNS);
       return next;
     });
@@ -8415,11 +8629,28 @@ export default function App() {
       }
     }
 
-    // Use canonical, key-order-independent comparison so already-saved quotes
-    // never trigger a false "modified" warning when clicking trash in the queue.
+    // Align unset signature/stamp fields with seller defaults (same as saveQuotationDraft)
+    // and use canonical, key-order-independent comparison so already-saved quotes never trigger a false prompt.
+    const targetForCompare: QuotationDraft = {
+      ...targetDraft,
+      showStamp:
+        targetDraft.showStamp !== undefined ? targetDraft.showStamp : Boolean(seller.showStamp),
+      signerTitle:
+        targetDraft.signerTitle !== undefined
+          ? targetDraft.signerTitle
+          : (seller.signerTitle || ''),
+      signerName:
+        targetDraft.signerName !== undefined
+          ? targetDraft.signerName
+          : (seller.signerName || ''),
+      signerTopGap:
+        targetDraft.signerTopGap !== undefined
+          ? targetDraft.signerTopGap
+          : (seller.signerTopGap ?? 48),
+    };
     const archiveMatches = Boolean(
       existingArchiveDraft &&
-        areQuotesEquivalent(targetDraft, existingArchiveDraft, hasStructuredLink)
+        areQuotesEquivalent(targetForCompare, existingArchiveDraft, hasStructuredLink)
     );
     const rowsMatch =
       incomingRows.length > 0 && doHistoryRowsMatchExact(incomingRows, matchingHistoryRows);
@@ -8561,8 +8792,7 @@ export default function App() {
     for (const item of targetDraft.items) {
       draftGrandTotal += computeLineAmounts(item, targetDraft.vatRate).lineTotal;
     }
-    const baseArchivedDraft: QuotationDraft = {
-      ...buildDraftForArchive(targetDraft, hasStructuredLink),
+    const stampedSignatureFields = {
       showStamp:
         targetDraft.showStamp !== undefined ? targetDraft.showStamp : Boolean(seller.showStamp),
       signerTitle:
@@ -8577,6 +8807,10 @@ export default function App() {
         targetDraft.signerTopGap !== undefined
           ? targetDraft.signerTopGap
           : (seller.signerTopGap ?? 48),
+    };
+    const baseArchivedDraft: QuotationDraft = {
+      ...buildDraftForArchive(targetDraft, hasStructuredLink),
+      ...stampedSignatureFields,
     };
     // Strip temporary standalone-BBGN link helper fields before persisting the quote record
     const {
@@ -8750,6 +8984,14 @@ export default function App() {
           return { modalShouldClose: false, saved: false, error: msg };
         }
         if (targetDraft === quoteDraft) {
+          setQuoteDraft((prev) =>
+            prev.quoteNumber === targetDraft.quoteNumber && prev.quoteDate === targetDraft.quoteDate
+              ? {
+                  ...prev,
+                  ...stampedSignatureFields,
+                }
+              : prev
+          );
           activeQuoteEditContextRef.current = {
             id: localRecordToSave.id,
             updatedAt: localRecordToSave.updatedAt,
@@ -9104,6 +9346,16 @@ export default function App() {
         setQuotationHistoryStatus({ kind: 'info', text: msg });
         return { modalShouldClose: false, saved: false, error: msg };
       } else if (!structuredChanged && !archiveChanged) {
+        if (targetDraft === quoteDraft) {
+          setQuoteDraft((prev) =>
+            prev.quoteNumber === targetDraft.quoteNumber && prev.quoteDate === targetDraft.quoteDate
+              ? {
+                  ...prev,
+                  ...stampedSignatureFields,
+                }
+              : prev
+          );
+        }
         setQuotationHistoryStatus({
           kind: 'warning',
           text: `Không có thay đổi nào để lưu — báo giá "${targetDraft.quoteNumber || 'Chưa đặt số'}" ngày ${quoteDateVi} đã tồn tại giống hệt trên Google Sheet.`,
@@ -9122,6 +9374,14 @@ export default function App() {
           void pushAppConfigToSheet();
         }
         if (targetDraft === quoteDraft) {
+          setQuoteDraft((prev) =>
+            prev.quoteNumber === targetDraft.quoteNumber && prev.quoteDate === targetDraft.quoteDate
+              ? {
+                  ...prev,
+                  ...stampedSignatureFields,
+                }
+              : prev
+          );
           activeQuoteEditContextRef.current = {
             id: savedArchivedRecord.id,
             updatedAt: savedArchivedRecord.updatedAt,

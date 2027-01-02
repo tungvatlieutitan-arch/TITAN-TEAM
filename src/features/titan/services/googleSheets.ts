@@ -313,7 +313,9 @@ export async function fetchCustomersFromSheet(
     accessToken,
     preferredSheetTitle
   );
-  const range = formatSheetRange(metadata.sheetTitle, 'A1:J1000');
+  const matchedTab = metadata.allTabs.find((t) => t.title === metadata.sheetTitle);
+  const lastColIdx = Math.min(Math.max(matchedTab?.columnCount ?? 11, 10), 15) - 1;
+  const range = formatSheetRange(metadata.sheetTitle, `A1:${colIndexToLetter(lastColIdx)}1000`);
 
   interface RawValues {
     values?: string[][];
@@ -943,9 +945,12 @@ export async function createCustomerSpreadsheet(accessToken: string): Promise<{
   const createdSheetId = created.sheets?.[0]?.properties?.sheetId ?? 0;
   await formatTaxAndPhoneColumnsAsText(created.spreadsheetId, createdSheetId, accessToken);
 
+  if (SHEET_HEADERS.length > 10) {
+    await resizeSheetGrid(created.spreadsheetId, createdSheetId, 1000, SHEET_HEADERS.length, accessToken);
+  }
   await sheetsFetch(
     `${SHEETS_API_BASE}/${created.spreadsheetId}/values/${encodeURIComponent(
-      formatSheetRange('Khách hàng', 'A1:J1')
+      formatSheetRange('Khách hàng', `A1:${colIndexToLetter(SHEET_HEADERS.length - 1)}1`)
     )}?valueInputOption=RAW`,
     accessToken,
     {

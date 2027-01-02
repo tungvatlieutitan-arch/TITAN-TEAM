@@ -140,7 +140,6 @@ export function CustomerFolderModal({
               setValue(e.target.value);
               if (error) setError('');
             }}
-            placeholder="Ví dụ: CIMEC hoặc 2027\CIMEC"
             className={`mt-1.5 h-10 w-full rounded-lg border px-3 text-sm font-medium text-[#16232E] focus:outline-none ${
               error || errorText
                 ? 'border-[#C93B2B] bg-[#FDF2F0]'
