@@ -6196,6 +6196,90 @@ export default function App() {
       return nextLocal;
     });
 
+    const applyLocalQuoteBbgnDelete = (list: ArchivedQuotation[]) =>
+      list.map((q) => {
+        if (q.id !== target.cleanId && q.id !== `lookup-${target.cleanId}`) return q;
+        const existingDrafts =
+          q.bbgnDrafts && q.bbgnDrafts.length > 0
+            ? q.bbgnDrafts
+            : q.bbgnDraft
+              ? [q.bbgnDraft]
+              : [];
+        const normalized = existingDrafts.map((b, idx) => ({
+          ...b,
+          bbgnBatchId: b.bbgnBatchId || `legacy-${target.cleanId}-${idx + 1}`,
+          deliveryBatchNumber: b.deliveryBatchNumber ?? idx + 1,
+        }));
+        const remainingRaw = batchId
+          ? normalized
+              .filter((b) => b.bbgnBatchId !== batchId)
+              .map((b, idx) => ({ ...b, deliveryBatchNumber: idx + 1 }))
+          : [];
+        if (remainingRaw.length === 0) {
+          const {
+            hasBbgn: _h,
+            bbgnNumber: _n,
+            bbgnDate: _d,
+            bbgnHideUnitPrice: _hp,
+            bbgnItemCount: _ic,
+            bbgnTotalAmount: _ta,
+            bbgnUpdatedAt: _ua,
+            bbgnCount: _c,
+            bbgnCompleted: _cp,
+            bbgnDraft: _bd,
+            bbgnDrafts: _bds,
+            ...rest
+          } = q;
+          return rest;
+        }
+        const remDeliveredTotal = remainingRaw.reduce(
+          (sum, b) =>
+            sum + b.items.reduce((s, it) => s + computeLineAmounts(it, b.vatRate).lineTotal, 0),
+          0
+        );
+        const nextCompleted =
+          q.totalAmount > 0 ? remDeliveredTotal >= q.totalAmount - 1000 : false;
+        const remaining = nextCompleted
+          ? remainingRaw
+          : remainingRaw.map((b) => (b.isDeliveryComplete ? { ...b, isDeliveryComplete: false } : b));
+        const latest = remaining[remaining.length - 1]!;
+        const latestTotal = latest.items.reduce(
+          (sum, it) => sum + computeLineAmounts(it, latest.vatRate).lineTotal,
+          0
+        );
+        return {
+          ...q,
+          hasBbgn: true,
+          bbgnCount: remaining.length,
+          bbgnCompleted: nextCompleted,
+          bbgnDrafts: remaining,
+          bbgnDraft: latest,
+          bbgnNumber: latest.bbgnNumber,
+          bbgnDate: latest.bbgnDate,
+          bbgnTotalAmount: latestTotal,
+          bbgnItemCount: latest.items.length,
+          bbgnHideUnitPrice: Boolean(latest.hideUnitPrice),
+        };
+      });
+
+    if (target.isQuoteRow) {
+      if (target.isSecondary) {
+        const nextLookup = applyLocalQuoteBbgnDelete(historyLookupQuotesRef.current);
+        historyLookupQuotesRef.current = nextLookup;
+        setHistoryLookupQuotes(nextLookup);
+      } else {
+        const nextPrimary = applyLocalQuoteBbgnDelete(archivedQuotesRef.current);
+        archivedQuotesRef.current = nextPrimary;
+        setArchivedQuotes(nextPrimary);
+        saveArchivedQuotesToStorage(
+          nextPrimary,
+          historyStoreSheetUrl.trim()
+            ? MAX_CACHED_ARCHIVED_QUOTES_WITH_SHEET
+            : MAX_LOCAL_ARCHIVED_QUOTES
+        );
+      }
+    }
+
     if (accessToken && target.targetSheetUrl && target.isQuoteRow && batchId) {
       setIsSavingBbgn(true);
       try {
@@ -6211,9 +6295,25 @@ export default function App() {
           batchId,
           storeSheetTitle: target.storeSheetTitle,
         });
+        if (!res.bbgnCompleted) {
+          setSavedBbgns((prev) => {
+            const nextLocal = prev.map((r) => {
+              const cleanRSrc = (r.sourceArchivedId || '').replace(/^lookup-/, '');
+              return cleanRSrc && cleanRSrc === target.cleanId && r.isDeliveryComplete
+                ? {
+                    ...r,
+                    isDeliveryComplete: false,
+                    ...(r.draft ? { draft: { ...r.draft, isDeliveryComplete: false } } : {}),
+                  }
+                : r;
+            });
+            saveArchivedBbgnsToStorage(nextLocal, MAX_LOCAL_ARCHIVED_BBGNS);
+            return nextLocal;
+          });
+        }
         const updateList = (list: ArchivedQuotation[]) =>
           list.map((q) => {
-            if (q.id !== target.cleanId) return q;
+            if (q.id !== target.cleanId && q.id !== `lookup-${target.cleanId}`) return q;
             if (res.bbgnCount === 0) {
               const {
                 hasBbgn: _h,
@@ -7484,6 +7584,10 @@ export default function App() {
           invoiceDate: target.draft?.invoiceDate ?? target.invoiceDate,
         })
       : '';
+    const suffixIdxMatch = /#(\d+)$/.exec(cleanTargetId);
+    const targetHdnIndex = suffixIdxMatch
+      ? Math.max(0, Number.parseInt(suffixIdxMatch[1] ?? '1', 10) - 1)
+      : undefined;
     const isTrulyStandalone = Boolean(target ? target.isStandalone : cleanTargetId.startsWith('hdn|'));
 
     setSavedHdns((prev) => {
@@ -7519,16 +7623,20 @@ export default function App() {
               ? [q.hdnDraft]
               : [];
         const remaining =
-          removedKey && existingDrafts.length > 1
-            ? existingDrafts.filter((h) => getHdnIdentityKey(h) !== removedKey)
+          existingDrafts.length > 1
+            ? removedKey
+              ? existingDrafts.filter((h) => getHdnIdentityKey(h) !== removedKey)
+              : targetHdnIndex !== undefined &&
+                  targetHdnIndex >= 0 &&
+                  targetHdnIndex < existingDrafts.length
+                ? existingDrafts.filter((_, idx) => idx !== targetHdnIndex)
+                : existingDrafts.slice(0, -1)
             : [];
         if (remaining.length > 0) {
           const latest = remaining[remaining.length - 1]!;
           const nextTotal = remaining.reduce((sum, h) => sum + computeHdnDraftGrandTotal(h), 0);
           const nextCompleted =
-            q.totalAmount > 0
-              ? isHdnAmountFullyMatched(q.totalAmount, nextTotal)
-              : q.hdnCompleted ?? false;
+            q.totalAmount > 0 ? isHdnAmountFullyMatched(q.totalAmount, nextTotal) : false;
           return {
             ...q,
             hasHdn: true,
@@ -7726,6 +7834,7 @@ export default function App() {
               targetQuoteId: cleanLinkId,
               ...(link.rowNumber !== undefined ? { targetRowNumber: link.rowNumber } : {}),
               ...(targetHdnKey ? { targetHdnKey } : {}),
+              ...(targetHdnIndex !== undefined ? { targetHdnIndex } : {}),
               ...(matchedArchForTotal && matchedArchForTotal.totalAmount > 0
                 ? { quoteTotalAmount: matchedArchForTotal.totalAmount }
                 : {}),

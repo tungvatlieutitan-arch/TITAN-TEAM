@@ -395,6 +395,7 @@ export function BbgnCustomerQuotesModal({
               onClose();
             }
           }}
+          seller={seller}
           onClose={() => setBatchesEntry(null)}
         />
       )}

@@ -4780,16 +4780,27 @@ export async function deleteBbgnBatchFromStoreSheet(params: {
     bbgnBatchId: b.bbgnBatchId || `legacy-${targetQuote.id}-${idx + 1}`,
     deliveryBatchNumber: b.deliveryBatchNumber ?? idx + 1,
   }));
-  const remaining = normalizedExisting
+  const remainingRaw = normalizedExisting
     .filter((b) => b.bbgnBatchId !== batchId)
     .map((b, idx) => ({ ...b, deliveryBatchNumber: idx + 1 }));
+  const quoteTotalAmount = Number.parseFloat(indexParts[4] ?? '') || 0;
+  const remainingDeliveredTotal = remainingRaw.reduce(
+    (sum, b) => sum + b.items.reduce((s, it) => s + computeLineAmounts(it, b.vatRate).lineTotal, 0),
+    0
+  );
+  const nextCompleted =
+    remainingRaw.length > 0 && quoteTotalAmount > 0
+      ? remainingDeliveredTotal >= quoteTotalAmount - 1000
+      : false;
+  const remaining = nextCompleted
+    ? remainingRaw
+    : remainingRaw.map((b) => (b.isDeliveryComplete ? { ...b, isDeliveryComplete: false } : b));
   const latest = remaining[remaining.length - 1];
   const latestTotalAmount = latest
     ? latest.items.reduce((sum, it) => sum + computeLineAmounts(it, latest.vatRate).lineTotal, 0)
     : 0;
   const latestItemCount = latest ? latest.items.length : 0;
   const latestHideUnitPrice = latest ? Boolean(latest.hideUnitPrice) : false;
-  const nextCompleted = remaining.length > 0 ? Boolean(latest?.isDeliveryComplete) : false;
   const nowIso = new Date().toISOString();
 
   const { payloadFields: existingHdnPayloadFields, hdnMeta: existingHdnMeta } =
@@ -6464,6 +6475,7 @@ export async function clearHdnFromQuoteStoreSheet(params: {
   targetQuoteId: string;
   targetRowNumber?: number;
   targetHdnKey?: string;
+  targetHdnIndex?: number;
   quoteTotalAmount?: number;
   storeSheetTitle?: string;
 }): Promise<{
@@ -6478,6 +6490,7 @@ export async function clearHdnFromQuoteStoreSheet(params: {
     targetQuoteId,
     targetRowNumber,
     targetHdnKey,
+    targetHdnIndex,
     quoteTotalAmount,
     storeSheetTitle,
   } = params;
@@ -6561,14 +6574,20 @@ export async function clearHdnFromQuoteStoreSheet(params: {
         : [];
   const normTargetKey = (targetHdnKey ?? '').trim();
   const remainingHdns =
-    normTargetKey && existingHdns.length > 1
-      ? existingHdns.filter((h) => getHdnIdentityKey(h) !== normTargetKey)
-      : normTargetKey && existingHdns.length === 1
+    existingHdns.length > 1
+      ? normTargetKey
+        ? existingHdns.filter((h) => getHdnIdentityKey(h) !== normTargetKey)
+        : targetHdnIndex !== undefined && targetHdnIndex >= 0 && targetHdnIndex < existingHdns.length
+          ? existingHdns.filter((_, idx) => idx !== targetHdnIndex)
+          : existingHdns.slice(0, -1)
+      : normTargetKey
         ? existingHdns.filter((h) => getHdnIdentityKey(h) !== normTargetKey)
         : [];
   const finalRemaining =
     normTargetKey && remainingHdns.length === existingHdns.length && existingHdns.length > 1
-      ? existingHdns.slice(0, -1)
+      ? targetHdnIndex !== undefined && targetHdnIndex >= 0 && targetHdnIndex < existingHdns.length
+        ? existingHdns.filter((_, idx) => idx !== targetHdnIndex)
+        : existingHdns.slice(0, -1)
       : remainingHdns;
   const remainingForStorage = finalRemaining.map((h) => dedupeHdnDraftForStorage(h));
   const latestRemaining = remainingForStorage[remainingForStorage.length - 1] ?? null;
@@ -6583,7 +6602,7 @@ export async function clearHdnFromQuoteStoreSheet(params: {
     finalRemaining.length > 0
       ? effectiveQuoteTotal > 0
         ? isHdnAmountFullyMatched(effectiveQuoteTotal, nextTotalAmount)
-        : decoded.hdnCompleted ?? false
+        : false
       : null;
 
   const latestBbgn = decoded.bbgnDrafts[decoded.bbgnDrafts.length - 1] ?? decoded.bbgnDraft;

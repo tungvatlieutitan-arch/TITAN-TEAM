@@ -469,11 +469,19 @@ export function HdnHistoryModal({
     linked: boolean;
     record: ArchivedHdn | null;
     quoteEntry: MergedQuoteEntry | null;
+    summary: QuoteHdnSummaryState | null;
   } {
-    const directById = savedHdnLookup.byArchivedId.get(rec.id)?.[0] ?? null;
-    const directByNum = rec.bbgnNumber?.trim()
-      ? savedHdnLookup.byNumber.get(rec.bbgnNumber.trim().toLocaleUpperCase('vi'))?.[0] ?? null
-      : null;
+    const directByIdList = savedHdnLookup.byArchivedId.get(rec.id) ?? [];
+    const directByNumList = rec.bbgnNumber?.trim()
+      ? savedHdnLookup.byNumber.get(rec.bbgnNumber.trim().toLocaleUpperCase('vi')) ?? []
+      : [];
+    const directCombined: ArchivedHdn[] = [];
+    const seenDirect = new Set<string>();
+    for (const h of [...directByIdList, ...directByNumList]) {
+      if (seenDirect.has(h.id)) continue;
+      seenDirect.add(h.id);
+      directCombined.push(h);
+    }
     const quoteEntry = findQuoteEntryByLink({
       ...(rec.sourceArchivedId ? { archivedId: rec.sourceArchivedId } : {}),
       ...(rec.sourceQuoteKey ? { quoteKey: rec.sourceQuoteKey } : {}),
@@ -507,11 +515,25 @@ export function HdnHistoryModal({
     const quoteHdnRecordMatch = quoteHdn
       ? quoteHdn.records.find((h) => doesHdnMatchBbgn(h)) ?? null
       : null;
-    const matched = directById ?? directByNum ?? quoteHdnRecordMatch;
+    const matched = directCombined[0] ?? quoteHdnRecordMatch;
+    const hasQuoteLevelFallback = Boolean(
+      quoteHdn && quoteHdn.count > 0 && quoteHdn.records.length === 0
+    );
+    const linked = Boolean(matched || hasQuoteLevelFallback);
+    const summary = linked
+      ? quoteHdn && quoteHdn.count >= 1
+        ? quoteHdn
+        : computeQuoteHdnSummaryState({
+            archived: null,
+            linkedRecords: directCombined,
+            quoteTotalAmount: rec.hideUnitPrice ? 0 : rec.totalAmount || 0,
+          })
+      : null;
     return {
-      linked: Boolean(matched || (quoteHdn && quoteHdn.count > 0 && quoteHdn.records.length === 0)),
+      linked,
       record: matched,
       quoteEntry,
+      summary,
     };
   }
 
@@ -1330,6 +1352,16 @@ export function HdnHistoryModal({
                               BBGN lẻ (chung dòng HĐN)
                             </span>
                           )}
+                          {hdnInfo.summary?.status === 'completed' && (
+                            <span className="rounded bg-[#EBF7F5] px-1.5 py-0.5 text-[10px] font-semibold text-[#0C7568] whitespace-nowrap">
+                              {hdnInfo.summary.label}
+                            </span>
+                          )}
+                          {hdnInfo.summary?.status === 'partial' && (
+                            <span className="rounded border border-[#E5C97B] bg-[#FFF8DC] px-1.5 py-0.5 text-[10px] font-semibold text-[#7A5400] whitespace-nowrap">
+                              {hdnInfo.summary.label}
+                            </span>
+                          )}
                         </div>
                         <p className="truncate text-xs font-medium text-[#334857]">
                           {rec.customerName || 'Chưa rõ tên khách hàng'}
@@ -1359,6 +1391,10 @@ export function HdnHistoryModal({
                             disabled={isCreating || isHdnPreviewLoading}
                             onClick={() => {
                               if (hdnInfo.linked) {
+                                if (hdnInfo.quoteEntry && hdnInfo.summary && hdnInfo.summary.count >= 1) {
+                                  setHdnsEntry(hdnInfo.quoteEntry);
+                                  return;
+                                }
                                 void handlePreviewLinkedHdn({
                                   linkedHdn: hdnInfo.record,
                                   linkedArchived:
@@ -1379,19 +1415,25 @@ export function HdnHistoryModal({
                               }
                             }}
                             className={`inline-flex h-8 items-center gap-1 rounded-md border px-2.5 text-xs font-semibold transition-colors disabled:opacity-60 whitespace-nowrap ${
-                              hdnInfo.linked
-                                ? 'border-[#E6A29B] bg-[#FDF2F0] text-[#CC0000] hover:bg-[#FBE4E0]'
-                                : 'border-[#F2C7C1] bg-white text-[#CC0000] hover:bg-[#FDF2F0]'
+                              hdnInfo.summary?.status === 'completed'
+                                ? 'border-[#0C7568] bg-[#0C7568] text-white hover:bg-[#095E53]'
+                                : hdnInfo.summary?.status === 'partial'
+                                  ? 'border-[#E5C97B] bg-[#FFF8DC] text-[#7A5400] hover:bg-[#FEF0B8]'
+                                  : 'border-[#F2C7C1] bg-white text-[#CC0000] hover:bg-[#FDF2F0]'
                             }`}
                           >
                             {isCreating || isHdnPreviewLoading ? (
                               <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                            ) : hdnInfo.linked ? (
+                            ) : hdnInfo.summary?.status === 'completed' ? (
                               <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            ) : hdnInfo.summary?.status === 'partial' ? (
+                              <Clock className="h-3.5 w-3.5" aria-hidden="true" />
                             ) : (
                               <ReceiptText className="h-3.5 w-3.5" aria-hidden="true" />
                             )}
-                            <span>{hdnInfo.linked ? 'Đã xuất HĐ' : 'Lập HĐN từ BBGN này'}</span>
+                            <span>
+                              {hdnInfo.summary ? hdnInfo.summary.label : 'Lập HĐN từ BBGN này'}
+                            </span>
                           </button>
                         )}
                       </div>
