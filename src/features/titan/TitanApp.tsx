@@ -1393,11 +1393,19 @@ export default function App() {
   );
 
   const pushSystemConfigToSheet = useCallback(
-    async (urlOverride?: string, tokenOverride?: string): Promise<boolean> => {
+    async (
+      urlOverride?: string,
+      tokenOverride?: string,
+      expectedUpdatedAtOverride?: string
+    ): Promise<boolean> => {
       const targetUrl = urlOverride ?? systemConfigSheetUrl;
       const targetToken = tokenOverride ?? accessToken;
       if (!targetUrl || !targetToken) return false;
       const snap = latestSystemConfigRef.current;
+      const effectiveExpectedUpdatedAt =
+        expectedUpdatedAtOverride !== undefined
+          ? expectedUpdatedAtOverride
+          : systemConfigLastSyncedAt ?? undefined;
       try {
         const res = await saveSystemConfigToSheet(
           targetUrl,
@@ -1427,7 +1435,7 @@ export default function App() {
             bbgnDefaults: snap.bbgnDefaults,
             hdnDefaults: snap.hdnDefaults,
           },
-          systemConfigLastSyncedAt ? { expectedUpdatedAt: systemConfigLastSyncedAt } : undefined
+          effectiveExpectedUpdatedAt ? { expectedUpdatedAt: effectiveExpectedUpdatedAt } : undefined
         );
         if (res.mergedDailySeq) {
           mergeDailyQuoteSeqMap(res.mergedDailySeq);
@@ -1491,8 +1499,12 @@ export default function App() {
           isHydratingSystemConfigRef.current = true;
           const cfg = res.config;
 
+          const prevSnap = latestSystemConfigRef.current;
+          const nextSnap = { ...prevSnap };
+          let needsLinkBackfill = false;
           if (cfg.seller) {
             const nextSeller: SellerProfile = { ...DEFAULT_SELLER_PROFILE, ...cfg.seller };
+            nextSnap.seller = nextSeller;
             setSeller(nextSeller);
             saveSellerProfile(nextSeller);
           }
@@ -1504,6 +1516,8 @@ export default function App() {
             mergeDailyQuoteSeqMap(cfg.dailySeq);
           }
           if (cfg.pdfPrefs) {
+            nextSnap.fitPdfToPages = cfg.pdfPrefs.fitToPages;
+            nextSnap.targetPdfPages = cfg.pdfPrefs.targetPages;
             setFitPdfToPages(cfg.pdfPrefs.fitToPages);
             setTargetPdfPages(cfg.pdfPrefs.targetPages);
             savePdfExportPrefs(cfg.pdfPrefs);
@@ -1513,6 +1527,7 @@ export default function App() {
               ...DEFAULT_QUOTATION_DEFAULTS,
               ...cfg.quotationDefaults,
             };
+            nextSnap.quotationDefaults = nextDefaults;
             setQuotationDefaults(nextDefaults);
             saveQuotationDefaults(nextDefaults);
           }
@@ -1521,6 +1536,7 @@ export default function App() {
               ...DEFAULT_BBGN_DEFAULTS,
               ...cfg.bbgnDefaults,
             };
+            nextSnap.bbgnDefaults = nextBbgnDefaults;
             setBbgnDefaults(nextBbgnDefaults);
             saveBbgnDefaults(nextBbgnDefaults);
           }
@@ -1532,72 +1548,113 @@ export default function App() {
               paymentMethod:
                 cfg.hdnDefaults.paymentMethod?.trim() || DEFAULT_HDN_DEFAULTS.paymentMethod,
             };
+            nextSnap.hdnDefaults = nextHdnDefaults;
             setHdnDefaults(nextHdnDefaults);
             saveHdnDefaults(nextHdnDefaults);
           }
-          if (cfg.sheetLinks) {
-            const links = cfg.sheetLinks;
-            if (links.customersUrl?.trim()) {
-              saveGoogleSheetUrl(links.customersUrl);
-              setSheetUrl(links.customersUrl);
+          const links = cfg.sheetLinks ?? {};
+          const remoteCustomersUrl = (links.customersUrl ?? '').trim();
+          if (remoteCustomersUrl) {
+            saveGoogleSheetUrl(remoteCustomersUrl);
+            setSheetUrl(remoteCustomersUrl);
+            nextSnap.sheetUrl = remoteCustomersUrl;
+          } else if (prevSnap.sheetUrl.trim()) {
+            needsLinkBackfill = true;
+          }
+          const remoteCustomersTab = (links.customersTab ?? '').trim();
+          if (remoteCustomersTab) {
+            saveGoogleSheetTab(remoteCustomersTab);
+            setSelectedSheetTab(remoteCustomersTab);
+            nextSnap.selectedSheetTab = remoteCustomersTab;
+          } else if (prevSnap.selectedSheetTab.trim()) {
+            needsLinkBackfill = true;
+          }
+          const remoteUnifiedUrl = (links.unifiedDataSheetUrl ?? '').trim();
+          if (remoteUnifiedUrl) {
+            saveUnifiedDataSheetUrl(remoteUnifiedUrl);
+            setUnifiedDataSheetUrl(remoteUnifiedUrl);
+            saveQuotationSheetUrl(remoteUnifiedUrl);
+            setQuotationSheetUrl(remoteUnifiedUrl);
+            saveQuotationLookupSheetUrl(remoteUnifiedUrl);
+            setQuotationLookupSheetUrl(remoteUnifiedUrl);
+            saveHistoryStoreSheetUrl(remoteUnifiedUrl);
+            setHistoryStoreSheetUrl(remoteUnifiedUrl);
+            saveHistoryLookupSheetUrl(remoteUnifiedUrl);
+            setHistoryLookupSheetUrl(remoteUnifiedUrl);
+            nextSnap.unifiedDataSheetUrl = remoteUnifiedUrl;
+            nextSnap.quotationSheetUrl = remoteUnifiedUrl;
+            nextSnap.quotationLookupSheetUrl = remoteUnifiedUrl;
+            nextSnap.historyStoreSheetUrl = remoteUnifiedUrl;
+            nextSnap.historyLookupSheetUrl = remoteUnifiedUrl;
+          } else {
+            if (prevSnap.unifiedDataSheetUrl.trim()) {
+              needsLinkBackfill = true;
             }
-            if (links.customersTab?.trim()) {
-              saveGoogleSheetTab(links.customersTab);
-              setSelectedSheetTab(links.customersTab);
+            if (links.quotationUrl?.trim()) {
+              const qUrl = links.quotationUrl.trim();
+              saveQuotationSheetUrl(qUrl);
+              setQuotationSheetUrl(qUrl);
+              nextSnap.quotationSheetUrl = qUrl;
             }
-            if (links.unifiedDataSheetUrl?.trim()) {
-              const u = links.unifiedDataSheetUrl.trim();
-              saveUnifiedDataSheetUrl(u);
-              setUnifiedDataSheetUrl(u);
-              saveQuotationSheetUrl(u);
-              setQuotationSheetUrl(u);
-              saveQuotationLookupSheetUrl(u);
-              setQuotationLookupSheetUrl(u);
-              saveHistoryStoreSheetUrl(u);
-              setHistoryStoreSheetUrl(u);
-              saveHistoryLookupSheetUrl(u);
-              setHistoryLookupSheetUrl(u);
-            } else {
-              if (links.quotationUrl?.trim()) {
-                saveQuotationSheetUrl(links.quotationUrl);
-                setQuotationSheetUrl(links.quotationUrl);
-              }
-              if (links.quotationLookupUrl?.trim()) {
-                saveQuotationLookupSheetUrl(links.quotationLookupUrl);
-                setQuotationLookupSheetUrl(links.quotationLookupUrl);
-              }
-              if (links.historyStoreUrl?.trim()) {
-                saveHistoryStoreSheetUrl(links.historyStoreUrl);
-                setHistoryStoreSheetUrl(links.historyStoreUrl);
-              }
-              if (links.historyLookupUrl?.trim()) {
-                saveHistoryLookupSheetUrl(links.historyLookupUrl);
-                setHistoryLookupSheetUrl(links.historyLookupUrl);
-              }
+            if (links.quotationLookupUrl?.trim()) {
+              const qlUrl = links.quotationLookupUrl.trim();
+              saveQuotationLookupSheetUrl(qlUrl);
+              setQuotationLookupSheetUrl(qlUrl);
+              nextSnap.quotationLookupSheetUrl = qlUrl;
             }
-            if (links.quotationTab?.trim()) {
-              saveQuotationSheetTab(links.quotationTab);
-              setQuotationSheetTab(links.quotationTab);
+            if (links.historyStoreUrl?.trim()) {
+              const hsUrl = links.historyStoreUrl.trim();
+              saveHistoryStoreSheetUrl(hsUrl);
+              setHistoryStoreSheetUrl(hsUrl);
+              nextSnap.historyStoreSheetUrl = hsUrl;
             }
-            if (links.quotationLookupTab !== undefined) {
-              saveQuotationLookupTab(links.quotationLookupTab);
-              setQuotationLookupTab(links.quotationLookupTab);
-            }
-            if (links.historyStoreTab?.trim()) {
-              saveHistoryStoreTab(links.historyStoreTab);
-              setHistoryStoreTab(links.historyStoreTab);
-            }
-            if (links.historyLookupTab !== undefined) {
-              saveHistoryLookupTab(links.historyLookupTab);
-              setHistoryLookupTab(links.historyLookupTab);
+            if (links.historyLookupUrl?.trim()) {
+              const hlUrl = links.historyLookupUrl.trim();
+              saveHistoryLookupSheetUrl(hlUrl);
+              setHistoryLookupSheetUrl(hlUrl);
+              nextSnap.historyLookupSheetUrl = hlUrl;
             }
           }
+          if (links.quotationTab?.trim()) {
+            const qTab = links.quotationTab.trim();
+            saveQuotationSheetTab(qTab);
+            setQuotationSheetTab(qTab);
+            nextSnap.quotationSheetTab = qTab;
+          } else if (prevSnap.quotationSheetTab.trim()) {
+            needsLinkBackfill = true;
+          }
+          if (links.quotationLookupTab !== undefined) {
+            saveQuotationLookupTab(links.quotationLookupTab);
+            setQuotationLookupTab(links.quotationLookupTab);
+            nextSnap.quotationLookupTab = links.quotationLookupTab;
+          } else if (prevSnap.quotationLookupTab.trim()) {
+            needsLinkBackfill = true;
+          }
+          if (links.historyStoreTab?.trim()) {
+            const hsTab = links.historyStoreTab.trim();
+            saveHistoryStoreTab(hsTab);
+            setHistoryStoreTab(hsTab);
+            nextSnap.historyStoreTab = hsTab;
+          } else if (prevSnap.historyStoreTab.trim()) {
+            needsLinkBackfill = true;
+          }
+          if (links.historyLookupTab !== undefined) {
+            saveHistoryLookupTab(links.historyLookupTab);
+            setHistoryLookupTab(links.historyLookupTab);
+            nextSnap.historyLookupTab = links.historyLookupTab;
+          } else if (prevSnap.historyLookupTab.trim()) {
+            needsLinkBackfill = true;
+          }
 
+          latestSystemConfigRef.current = nextSnap;
           setSystemConfigLastSyncedAt(cfg.updatedAt);
           hasLoadedSystemConfigForUrlRef.current = targetUrl;
           window.setTimeout(() => {
             isHydratingSystemConfigRef.current = false;
           }, 100);
+          if (needsLinkBackfill) {
+            void pushSystemConfigToSheet(targetUrl, targetToken, cfg.updatedAt);
+          }
           return true;
         }
 
@@ -3194,11 +3251,15 @@ export default function App() {
     catalogVersion,
     sheetUrl,
     selectedSheetTab,
+    unifiedDataSheetUrl,
     quotationSheetUrl,
     quotationSheetTab,
     quotationLookupSheetUrl,
+    quotationLookupTab,
     historyStoreSheetUrl,
+    historyStoreTab,
     historyLookupSheetUrl,
+    historyLookupTab,
     fitPdfToPages,
     targetPdfPages,
     quotationDefaults,
@@ -3384,15 +3445,26 @@ export default function App() {
       setSheetMeta(null);
       setSelectedSheetTab('');
       saveGoogleSheetTab('');
+      latestSystemConfigRef.current = {
+        ...latestSystemConfigRef.current,
+        sheetUrl: '',
+        selectedSheetTab: '',
+      };
       setCustomers(loadSavedCustomers());
       return;
     }
     const tabToUse = nextTab ?? '';
     setSelectedSheetTab(tabToUse);
     saveGoogleSheetTab(tabToUse);
+    latestSystemConfigRef.current = {
+      ...latestSystemConfigRef.current,
+      sheetUrl: nextUrl,
+      selectedSheetTab: tabToUse,
+    };
     if (accessToken) {
       void syncFromGoogleSheet(nextUrl, accessToken, tabToUse);
     }
+    void pushAppConfigToSheet();
   }
 
   function handleSaveUnifiedDataSheetUrlConfig(url: string) {
@@ -3407,6 +3479,14 @@ export default function App() {
     setHistoryStoreSheetUrl(nextUrl);
     saveHistoryLookupSheetUrl(nextUrl);
     setHistoryLookupSheetUrl(nextUrl);
+    latestSystemConfigRef.current = {
+      ...latestSystemConfigRef.current,
+      unifiedDataSheetUrl: nextUrl,
+      quotationSheetUrl: nextUrl,
+      quotationLookupSheetUrl: nextUrl,
+      historyStoreSheetUrl: nextUrl,
+      historyLookupSheetUrl: nextUrl,
+    };
     setUnifiedDataError(null);
     setQuotationSheetError(null);
     setQuotationLookupError(null);
@@ -3463,6 +3543,10 @@ export default function App() {
   function handleSelectQuotationMainTab(tab: string) {
     setQuotationSheetTab(tab);
     saveQuotationSheetTab(tab);
+    latestSystemConfigRef.current = {
+      ...latestSystemConfigRef.current,
+      quotationSheetTab: tab,
+    };
     if (accessToken && quotationSheetUrl) {
       syncedPrimaryQuotationKeyRef.current = `${accessToken}::${quotationSheetUrl}::${tab}`;
       void syncQuotationSheetMeta(quotationSheetUrl, accessToken, tab);
@@ -3473,6 +3557,10 @@ export default function App() {
   function handleSelectQuotationSecondaryTab(tab: string) {
     setQuotationLookupTab(tab);
     saveQuotationLookupTab(tab);
+    latestSystemConfigRef.current = {
+      ...latestSystemConfigRef.current,
+      quotationLookupTab: tab,
+    };
     if (accessToken && quotationLookupSheetUrl) {
       syncedQuotationLookupKeyRef.current = `${accessToken}::${quotationLookupSheetUrl}::${tab}`;
       void syncQuotationLookupFromSheet(quotationLookupSheetUrl, accessToken, tab);
@@ -3483,6 +3571,10 @@ export default function App() {
   function handleSelectHistoryMainTab(tab: string) {
     setHistoryStoreTab(tab);
     saveHistoryStoreTab(tab);
+    latestSystemConfigRef.current = {
+      ...latestSystemConfigRef.current,
+      historyStoreTab: tab,
+    };
     if (accessToken && historyStoreSheetUrl) {
       syncedHistoryStoreKeyRef.current = `${accessToken}::${historyStoreSheetUrl}::${tab}`;
       void syncHistoryStoreFromSheet(historyStoreSheetUrl, accessToken, tab);
@@ -3493,6 +3585,10 @@ export default function App() {
   function handleSelectHistorySecondaryTab(tab: string) {
     setHistoryLookupTab(tab);
     saveHistoryLookupTab(tab);
+    latestSystemConfigRef.current = {
+      ...latestSystemConfigRef.current,
+      historyLookupTab: tab,
+    };
     if (accessToken && historyLookupSheetUrl) {
       syncedHistoryLookupKeyRef.current = `${accessToken}::${historyLookupSheetUrl}::${tab}`;
       void syncHistoryLookupFromSheet(historyLookupSheetUrl, accessToken, tab);
