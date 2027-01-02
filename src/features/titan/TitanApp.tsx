@@ -3304,34 +3304,24 @@ export default function App() {
     setTokenExpiryNotice(null);
     setDismissedExpiryKind(null);
 
-    saveGoogleSheetUrl('');
-    saveGoogleSheetTab('');
-    setSheetUrl('');
-    setSelectedSheetTab('');
+    // Keep saved Sheet URLs and tab names so logging back in reconnects every link automatically
     setSheetMeta(null);
     setSheetSyncError(null);
 
-    saveQuotationSheetUrl('');
-    saveQuotationSheetTab('');
-    setQuotationSheetUrl('');
-    setQuotationSheetTab('');
+    setUnifiedDataSheetMeta(null);
+    setUnifiedDataError(null);
+
     setQuotationSheetMeta(null);
     setQuotationSheetError(null);
     setQuotationHistoryStatus(null);
 
-    saveQuotationLookupSheetUrl('');
-    setQuotationLookupSheetUrl('');
     setQuotationLookupMeta(null);
     setQuotationLookupError(null);
     setQuotationLookupHistory([]);
 
-    saveHistoryStoreSheetUrl('');
-    setHistoryStoreSheetUrl('');
     setHistoryStoreMeta(null);
     setHistoryStoreError(null);
 
-    saveHistoryLookupSheetUrl('');
-    setHistoryLookupSheetUrl('');
     setHistoryLookupMeta(null);
     setHistoryLookupError(null);
     setHistoryLookupQuotes([]);
@@ -3343,8 +3333,6 @@ export default function App() {
     syncedHistoryLookupKeyRef.current = '';
     invalidateSpreadsheetMetadataCache();
 
-    saveSystemConfigSheetUrl('');
-    setSystemConfigSheetUrl('');
     setSystemConfigMeta(null);
     setSystemConfigError(null);
     setSystemConfigLastSyncedAt(null);

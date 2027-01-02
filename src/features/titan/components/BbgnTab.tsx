@@ -1794,7 +1794,7 @@ export function BbgnTab({
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
                 <label htmlFor="bbgn-number" className="block text-xs font-medium text-[#556877]">
-                  Số BBGN (Tên khách_3 số cuối MST/SĐT - YYMMDD - STT)
+                  Số BBGN (Mã DN_3 số cuối MST/SĐT - YYMMDD - STT)
                 </label>
                 <input
                   id="bbgn-number"

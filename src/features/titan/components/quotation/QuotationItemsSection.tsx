@@ -154,7 +154,7 @@ export function QuotationItemsSection({
       <div className="grid gap-3 sm:grid-cols-3">
         <div>
           <label htmlFor="quote-number" className="block text-xs font-medium text-[#556877]">
-            Số báo giá (Tên khách_3 số cuối MST/SĐT - YYMMDD - STT)
+            Số báo giá (Mã DN_3 số cuối MST/SĐT - YYMMDD - STT)
           </label>
           <input
             id="quote-number"

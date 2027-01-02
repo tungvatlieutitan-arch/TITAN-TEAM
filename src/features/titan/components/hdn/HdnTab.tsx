@@ -836,7 +836,7 @@ export function HdnTab({
                   <div>
                     <div className="mb-1 flex items-center justify-between gap-2">
                       <label className="block text-xs font-medium text-[#556877]">
-                        Số hóa đơn (No.)
+                        Số hóa đơn (Mã DN_3 số cuối MST/SĐT - YYMMDD - STT)
                       </label>
                       {getNextHdnSeq && draft.invoiceNumber.trim() !== '' && (
                         <button
@@ -845,7 +845,7 @@ export function HdnTab({
                             setIsManualInvoiceNumber(false);
                             onUpdateDraft((prev) => ({ ...prev, invoiceNumber: '' }));
                           }}
-                          className="text-[11px] font-medium text-[#556877] hover:text-[#16232E] hover:underline"
+                          className="shrink-0 whitespace-nowrap text-[11px] font-medium text-[#556877] hover:text-[#16232E] hover:underline"
                         >
                           Đặt lại &lt;Chưa cấp số&gt;
                         </button>
@@ -871,7 +871,7 @@ export function HdnTab({
                               };
                             });
                           }}
-                          className="text-[11px] font-medium text-[#0F8C7D] hover:underline"
+                          className="shrink-0 whitespace-nowrap text-[11px] font-medium text-[#0F8C7D] hover:underline"
                         >
                           Tạo mã tự động
                         </button>

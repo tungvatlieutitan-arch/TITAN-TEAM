@@ -31,7 +31,7 @@ interface ProductNameConfigModalProps {
 }
 
 export function ProductNameConfigModal({ open, onClose, onSaved }: ProductNameConfigModalProps) {
-  const [activeTab, setActiveTab] = useState<ConfigTab>('grades');
+  const [activeTab, setActiveTab] = useState<ConfigTab>('shapes');
   const [searchQuery, setSearchQuery] = useState('');
 
   const [grades, setGrades] = useState<string[]>([]);
@@ -256,8 +256,8 @@ export function ProductNameConfigModal({ open, onClose, onSaved }: ProductNameCo
           <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[#EFF5F7] p-1">
             {(
               [
-                { id: 'grades', label: `Mác vật liệu (${grades.length})` },
                 { id: 'shapes', label: `Dạng vật liệu (${shapes.length})` },
+                { id: 'grades', label: `Mác vật liệu (${grades.length})` },
                 { id: 'sizes', label: `Size theo dạng (${shapeSizeGroups.length})` },
               ] as const
             ).map((tab) => (
